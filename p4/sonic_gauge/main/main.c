@@ -5,8 +5,9 @@
  * into a 5x5 square (640x640) centered on the 720 panel. The rim repeats
  * the outermost pixel. The picture is presented on a 16667 us slot.
  * Sprite frames stay on the 15 fps clock so the run cycle does not
- * play four times too fast. Boost stamps the packed aura with index 0
- * left empty. Samples are the 16-byte gauge-link packet.
+ * play four times too fast. Boost adds the packed aura, barrier, and
+ * sparks onto the framebuffer. Index 0 stays empty. The boot spray is a
+ * normal blit. Samples are the 16-byte gauge-link packet.
  */
 
 #include <string.h>

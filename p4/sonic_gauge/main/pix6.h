@@ -23,5 +23,10 @@ int pix_count(void);
 void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
               int dest_x, int dest_y, int use_origin, int clip_b, int skip0);
 
+/* Same placement as pix_blit. Index 0 is skipped. Every other pixel is a
+   saturating RGB565 add onto the framebuffer. */
+void pix_blit_add(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+                  int dest_x, int dest_y, int use_origin, int clip_b);
+
 uint16_t pix_rgb(uint32_t rgb888);
 uint16_t pix_sky(void);

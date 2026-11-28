@@ -13,14 +13,33 @@ static const char *TAG = "scene";
 
 #define TILE_W 256
 #define TILE_H 128
-#define PLAY_H 103
 #define HORIZON 53
 #define GRASS_Y 88
 #define BLADE_ROWS 16
-#define FEET_X 35
+/* Source x 64 is display x 360 (panel origin 40 + 64 * 5). The sprite
+   origin is the horizontal center, so this puts him in the middle of
+   the circle. Feet y stays 91, planted in the grass. The head sits near
+   source y 63, which is already the circle's vertical center, so lifting
+   him would only pull his feet off the ground. */
+#define FEET_X 64
 #define FEET_Y 91
+/* Screen tips from the Atom camera at feet (35, 91), shifted with him. */
+#define AURA_X (FEET_X + (66 - 35))
+#define AURA_Y 72
+#define BOOT_X (FEET_X + (76 - 35))
+#define BOOT_Y 90
+#define BAR_X (FEET_X + (68 - 35))
+#define BAR_Y 72
+#define SPARK_X (FEET_X + (22 - 35))
+#define SPARK_Y 88
 #define RING_Y 78
 #define RING_PERIOD 1536
+/* hud_gauge is 60x23. Top-left 34 centers the box on source x 64.
+   Opaque pixels end near source y 122 (display y 655). That corner is
+   about 36 px inside the r=360 bezel, and it leaves the outer source
+   row as scenery so the rim does not smear the gauge. */
+#define HUD_X 34
+#define HUD_Y 101
 
 static uint8_t *s_tile;
 static float s_scroll;
@@ -131,9 +150,9 @@ static void blit_anchor(uint8_t *frame, const pix_frame_t *fr, int x, int y)
     if (fr == 0) {
         return;
     }
-    pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, PLAY_H, 1);
-    pix_blit(frame, SCENE_W, SCENE_H, fr, x - TILE_W, y, 1, PLAY_H, 1);
-    pix_blit(frame, SCENE_W, SCENE_H, fr, x + TILE_W, y, 1, PLAY_H, 1);
+    pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+    pix_blit(frame, SCENE_W, SCENE_H, fr, x - TILE_W, y, 1, SCENE_H, 1);
+    pix_blit(frame, SCENE_W, SCENE_H, fr, x + TILE_W, y, 1, SCENE_H, 1);
 }
 
 static const pix_frame_t *named(const char *prefix, int index)
@@ -143,74 +162,12 @@ static const pix_frame_t *named(const char *prefix, int index)
     return pix_find(buf);
 }
 
-static uint16_t value_565(float t)
-{
-    int r;
-    int g;
-    int b;
-    if (t <= 0) {
-        return pix_rgb(0x00C853);
-    }
-    if (t >= 1) {
-        return pix_rgb(0xFF1744);
-    }
-    if (t < 0.5f) {
-        float u = t * 2.0f;
-        r = (int)(0x00 + (0xFF - 0x00) * u);
-        g = (int)(0xC8 + (0xD6 - 0xC8) * u);
-        b = (int)(0x53 + (0x00 - 0x53) * u);
-    } else {
-        float u = (t - 0.5f) * 2.0f;
-        r = 0xFF;
-        g = (int)(0xD6 + (0x17 - 0xD6) * u);
-        b = (int)(0x00 + (0x44 - 0x00) * u);
-    }
-    return pix_rgb(((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b);
-}
-
-static void draw_gauges(uint8_t *frame, int rpm, float spd, int tps, int clt)
-{
-    const int gauge_y = 103;
-    const int gauge_h = 25;
-    const int bar_w = 61;
-    const int bar_h = 10;
-    const int x0 = 2;
-    const int x1 = 65;
-    const int y0 = 105;
-    const int y1 = 116;
-    gh_fill_rect(frame, SCENE_W, SCENE_H, 0, gauge_y, SCENE_W, gauge_h, pix_rgb(0x101012));
-    struct {
-        float v, lo, hi;
-        int x, y;
-        int orange;
-    } bars[4] = {
-        {(float)rpm, 0, 8000, x0, y0, 0},
-        {spd, 0, 180, x1, y0, 1},
-        {(float)tps, 0, 100, x0, y1, 0},
-        {(float)clt, -40, 125, x1, y1, 0},
-    };
-    uint16_t track = pix_rgb(0x2A2A2A);
-    for (int i = 0; i < 4; i++) {
-        float span = bars[i].hi - bars[i].lo;
-        float frac = span > 0 ? (bars[i].v - bars[i].lo) / span : 0;
-        if (frac < 0) {
-            frac = 0;
-        }
-        if (frac > 1) {
-            frac = 1;
-        }
-        int fill = (int)(frac * bar_w);
-        gh_fill_rect(frame, SCENE_W, SCENE_H, bars[i].x, bars[i].y, bar_w, bar_h, track);
-        if (fill > 0) {
-            uint16_t col = bars[i].orange ? pix_rgb(0xFF8C00) : value_565(frac);
-            gh_fill_rect(frame, SCENE_W, SCENE_H, bars[i].x, bars[i].y, fill, bar_h, col);
-        }
-    }
-}
-
 void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
                 int boost, uint32_t step, float dt_s)
 {
+    (void)rpm;
+    (void)tps;
+    (void)clt;
     if (s_tile == 0 || frame == 0) {
         return;
     }
@@ -223,8 +180,9 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     if (dt_s > 0.05f) {
         dt_s = 0.05f;
     }
-    /* The Atom stepped 0.08 px per 66 ms frame. Keep that world speed at 60 Hz. */
-    s_scroll += spd_kmh * (0.08f * (1000.0f / 66.0f)) * dt_s;
+    /* Atom rate is 0.08 source px per 66 ms, times 5 so the world matches
+       the zoom. The 0.05 s cap and the 0.25 / 0.60 / 1.0 parallax stay. */
+    s_scroll += spd_kmh * (0.08f * (1000.0f / 66.0f) * 5.0f) * dt_s;
     int scroll = (int)s_scroll;
     int off_c = mod_pos((int)(s_scroll * 0.25f), TILE_W);
     int off_w = mod_pos((int)(s_scroll * 0.60f), TILE_W);
@@ -232,7 +190,7 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     memset(frame, 0, (size_t)SCENE_W * SCENE_H * 2);
     gh_copy_rows(s_tile, TILE_W, 0, HORIZON, off_c, frame, SCENE_W, 0);
     gh_copy_rows(s_tile, TILE_W, HORIZON, GRASS_Y, off_w, frame, SCENE_W, HORIZON);
-    gh_copy_rows(s_tile, TILE_W, GRASS_Y, PLAY_H, off_g, frame, SCENE_W, GRASS_Y);
+    gh_copy_rows(s_tile, TILE_W, GRASS_Y, TILE_H, off_g, frame, SCENE_W, GRASS_Y);
 
     for (int i = 0; i < 6; i++) {
         blit_anchor(frame, pix_find(k_props[i]), k_prop_x[i] - off_g, FEET_Y);
@@ -246,7 +204,7 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
             x -= RING_PERIOD;
         }
         if (x > -40 && x < SCENE_W + 40) {
-            pix_blit(frame, SCENE_W, SCENE_H, ring, x, RING_Y, 1, PLAY_H, 1);
+            pix_blit(frame, SCENE_W, SCENE_H, ring, x, RING_Y, 1, SCENE_H, 1);
         }
     }
 
@@ -259,18 +217,24 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
         tag = "run_slow";
     }
     int anim = (tag[0] == 'i') ? 0 : (int)(step % 8);
-    pix_blit(frame, SCENE_W, SCENE_H, named(tag, anim), FEET_X, FEET_Y, 1, PLAY_H, 1);
+    pix_blit(frame, SCENE_W, SCENE_H, named(tag, anim), FEET_X, FEET_Y, 1, SCENE_H, 1);
+
+    if (boost) {
+        /* Aura, barrier, and sparks are glows. The boot frames are a solid
+           spray (about half to two thirds filled), so a normal blit keeps
+           that shape instead of washing the center out to white. */
+        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_aura", (int)(step % 4)),
+                     AURA_X, AURA_Y, 1, SCENE_H);
+        pix_blit(frame, SCENE_W, SCENE_H, named("fx_boot", (int)(step % 6)),
+                 BOOT_X, BOOT_Y, 1, SCENE_H, 1);
+        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_bar", (int)(step % 4)),
+                     BAR_X, BAR_Y, 1, SCENE_H);
+        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_spark", (int)(step % 5)),
+                     SPARK_X, SPARK_Y, 1, SCENE_H);
+    }
 
     const pix_frame_t *hud = pix_find("hud_gauge");
     if (hud) {
-        pix_blit(frame, SCENE_W, SCENE_H, hud, 4, 2, 0, PLAY_H, 1);
+        pix_blit(frame, SCENE_W, SCENE_H, hud, HUD_X, HUD_Y, 0, SCENE_H, 1);
     }
-
-    if (boost) {
-        pix_blit(frame, SCENE_W, SCENE_H, named("fx_aura", (int)(step % 4)), 66, 72, 1, PLAY_H, 1);
-        pix_blit(frame, SCENE_W, SCENE_H, named("fx_boot", (int)(step % 6)), 76, 90, 1, PLAY_H, 1);
-        pix_blit(frame, SCENE_W, SCENE_H, named("fx_bar", (int)(step % 4)), 68, 72, 1, PLAY_H, 1);
-        pix_blit(frame, SCENE_W, SCENE_H, named("fx_spark", (int)(step % 5)), 22, 88, 1, PLAY_H, 1);
-    }
-    draw_gauges(frame, rpm, spd_kmh, tps, clt);
 }

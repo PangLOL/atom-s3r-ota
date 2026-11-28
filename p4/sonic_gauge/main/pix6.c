@@ -152,3 +152,60 @@ void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
         }
     }
 }
+
+static uint16_t add565(uint16_t dst, uint16_t src)
+{
+    unsigned r = (unsigned)(dst >> 11) + (unsigned)(src >> 11);
+    unsigned g = (unsigned)((dst >> 5) & 63u) + (unsigned)((src >> 5) & 63u);
+    unsigned b = (unsigned)(dst & 31u) + (unsigned)(src & 31u);
+    if (r > 31u) {
+        r = 31u;
+    }
+    if (g > 63u) {
+        g = 63u;
+    }
+    if (b > 31u) {
+        b = 31u;
+    }
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+void pix_blit_add(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+                  int dest_x, int dest_y, int use_origin, int clip_b)
+{
+    if (dst == 0 || fr == 0 || fr->w < 1 || fr->h < 1 || dw < 1 || dh < 1) {
+        return;
+    }
+    int x0 = use_origin ? dest_x - fr->ox : dest_x;
+    int y0 = use_origin ? dest_y - fr->oy : dest_y;
+    if (clip_b > dh) {
+        clip_b = dh;
+    }
+    if (clip_b < 1) {
+        return;
+    }
+    for (int y = 0; y < fr->h; y++) {
+        int dy = y0 + y;
+        if (dy < 0 || dy >= clip_b) {
+            continue;
+        }
+        const uint8_t *row = fr->idx + (size_t)y * (size_t)fr->w;
+        for (int x = 0; x < fr->w; x++) {
+            int dx = x0 + x;
+            if (dx < 0 || dx >= dw) {
+                continue;
+            }
+            int idx = row[x];
+            if (idx <= 0 || idx >= fr->colors) {
+                continue;
+            }
+            const uint8_t *p = (const uint8_t *)fr->pal + (size_t)idx * 2;
+            uint16_t c = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+            uint8_t *out = dst + ((size_t)dy * (size_t)dw + (size_t)dx) * 2;
+            uint16_t cur = (uint16_t)out[0] | ((uint16_t)out[1] << 8);
+            uint16_t sum = add565(cur, c);
+            out[0] = (uint8_t)(sum & 0xFF);
+            out[1] = (uint8_t)(sum >> 8);
+        }
+    }
+}
