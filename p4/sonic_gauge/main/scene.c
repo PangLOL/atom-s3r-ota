@@ -119,8 +119,18 @@ static int mod_pos(int v, int m)
 
 static const pix_frame_t *named(const char *prefix, int index)
 {
-    char buf[20];
-    snprintf(buf, sizeof(buf), "%s_%d", prefix, index);
+    /* idle_trigger_31 is the longest name count_prefix can ask for.
+       The formatter still sees a full int, which needs 24 bytes with
+       that prefix, so the buffer is larger than the old 20. */
+    char buf[32];
+    int wrote;
+    if (index < 0 || index > 31) {
+        return 0;
+    }
+    wrote = snprintf(buf, sizeof(buf), "%s_%d", prefix, index);
+    if (wrote < 0 || wrote >= (int)sizeof(buf)) {
+        return 0;
+    }
     return pix_find(buf);
 }
 
