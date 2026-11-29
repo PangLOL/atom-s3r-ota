@@ -32,8 +32,10 @@ static const char *TAG = "scene";
    right. The old shoe-line Y was 18 source px lower. */
 #define BOOT_X (AURA_X + 4)
 #define BOOT_Y AURA_Y
-#define BAR_X (FEET_X + (68 - 35))
-#define BAR_Y (72 + VIEW_PAD)
+/* Both sprites place their origin on the rightmost opaque pixel at
+   mid-height, so the same point puts the barrier tip on the aura tip. */
+#define BAR_X AURA_X
+#define BAR_Y AURA_Y
 #define SPARK_X (FEET_X + (22 - 35))
 #define SPARK_Y (88 + VIEW_PAD)
 #define RING_Y (78 + VIEW_PAD)
