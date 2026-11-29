@@ -1,13 +1,13 @@
 /*
  * Sonic gauge for the Waveshare ESP32-P4 720x720 panel.
  *
- * pixidx.bin is the Atom pack, unchanged. Each source pixel is copied
- * into a 5x5 square (640x640) centered on the 720 panel. The rim repeats
- * the outermost pixel. The picture is presented on a 16667 us slot.
- * Sprite frames stay on the 15 fps clock so the run cycle does not
- * play four times too fast. Boost adds the packed aura, barrier, and
- * sparks onto the framebuffer. Index 0 stays empty. The boot spray is a
- * normal blit. Samples are the 16-byte gauge-link packet.
+ * pixidx.bin is the Atom pack, unchanged. The scene is 144x144 source
+ * pixels and each one is copied into a 5x5 square, so the picture fills
+ * the 720 panel with no repeated-edge rim. Presented on a 16667 us slot.
+ * Sprite frames stay on the 15 fps clock. Boost sequences the packed
+ * aura, shockwave, barrier, and sparks, and every one of those layers
+ * is a saturating add. Index 0 stays empty. Samples are the 16-byte
+ * gauge-link packet.
  */
 
 #include <string.h>
@@ -34,7 +34,6 @@ static const char *TAG = "sonic";
 #define ORIGIN ((DST - SCENE_W * SCALE) / 2)
 #define FRAME_US 16667
 #define ANIM_US 66667
-#define VTEC_ON 5400
 
 extern const uint8_t pixidx_bin_start[] asm("_binary_pixidx_bin_start");
 extern const uint8_t pixidx_bin_end[] asm("_binary_pixidx_bin_end");
@@ -163,9 +162,9 @@ void app_main(void)
         float spd = fresh ? sample.spd_kmh : 0;
         int tps = fresh ? sample.tps : 0;
         int clt = fresh ? sample.clt : 0;
-        int boost = fresh && rpm >= VTEC_ON;
         uint32_t anim = (uint32_t)(t0 / ANIM_US);
-        scene_draw(play, rpm, spd, tps, clt, boost, anim, dt);
+        /* Boost phase lives in the scene. rpm is already 0 when the sample is stale. */
+        scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
         if (!fresh && sample.seen) {
             gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
         }

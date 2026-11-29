@@ -12,37 +12,92 @@
 static const char *TAG = "scene";
 
 #define TILE_W 256
-#define TILE_H 128
+/* The old 128-row playfield, plus 8 floor rows so the bottom brim is
+   another checker cycle instead of a smeared edge pixel. */
+#define TILE_PLAY_H 128
+#define VIEW_PAD 8
+#define TILE_H (TILE_PLAY_H + VIEW_PAD)
 #define HORIZON 53
 #define GRASS_Y 88
 #define BLADE_ROWS 16
-/* Source x 64 is display x 360 (panel origin 40 + 64 * 5). The sprite
-   origin is the horizontal center, so this puts him in the middle of
-   the circle. Feet y stays 91, planted in the grass. The head sits near
-   source y 63, which is already the circle's vertical center, so lifting
-   him would only pull his feet off the ground. */
-#define FEET_X 64
-#define FEET_Y 91
+/* The 144 source is the old 128 frame with 8 pixels of world on every
+   side. Feet (72, 99) land on the same panel pixels as feet (64, 91)
+   did inside the 40 px rim: 72*5 = 360, 99*5 = 495. */
+#define FEET_X (64 + VIEW_PAD)
+#define FEET_Y (91 + VIEW_PAD)
 /* Screen tips from the Atom camera at feet (35, 91), shifted with him. */
 #define AURA_X (FEET_X + (66 - 35))
-#define AURA_Y 72
+#define AURA_Y (72 + VIEW_PAD)
 #define BOOT_X (FEET_X + (76 - 35))
-#define BOOT_Y 90
+#define BOOT_Y (90 + VIEW_PAD)
 #define BAR_X (FEET_X + (68 - 35))
-#define BAR_Y 72
+#define BAR_Y (72 + VIEW_PAD)
 #define SPARK_X (FEET_X + (22 - 35))
-#define SPARK_Y 88
-#define RING_Y 78
+#define SPARK_Y (88 + VIEW_PAD)
+#define RING_Y (78 + VIEW_PAD)
 #define RING_PERIOD 1536
-/* hud_gauge is 60x23. Top-left 34 centers the box on source x 64.
-   Opaque pixels end near source y 122 (display y 655). That corner is
-   about 36 px inside the r=360 bezel, and it leaves the outer source
-   row as scenery so the rim does not smear the gauge. */
-#define HUD_X 34
-#define HUD_Y 101
+/* hud_gauge is 60x23. Top-left keeps the box centered on panel x 360
+   and the opaque bottom near panel y 655, inside the round bezel. */
+#define HUD_X (34 + VIEW_PAD)
+#define HUD_Y (101 + VIEW_PAD)
+
+#define FX_FRAME_MS 66
+#define IDLE_TRIGGER_MS 3500
+#define BOOST_END_MS 2000
+#define VTEC_ON_RPM 5400
+#define VTEC_OFF_RPM 5100
+#define SPEED_SLOW 40.0f
+#define SPEED_FAST 80.0f
+#define SPIN_RPM 1200
+
+enum {
+    TAG_IDLE = 0,
+    TAG_TRIGGER,
+    TAG_SPIN,
+    TAG_SLOW,
+    TAG_MED,
+    TAG_FAST
+};
+
+enum {
+    PH_IDLE = 0,
+    PH_RUN,
+    PH_END,
+    PH_BAR
+};
 
 static uint8_t *s_tile;
 static float s_scroll;
+
+static int s_n_idle;
+static int s_n_trigger;
+static int s_n_spin;
+static int s_n_slow;
+static int s_n_med;
+static int s_n_fast;
+static int s_n_rings;
+static int s_n_aura;
+static int s_n_boot;
+static int s_n_bar;
+static int s_n_spark;
+
+static int s_tag = TAG_IDLE;
+static int s_anim_i;
+static int s_anim_accum;
+static int s_idle_wait;
+static int s_triggering;
+static int s_run_pending = -1;
+
+static int s_fx_phase = PH_IDLE;
+static int s_fx_initiated;
+static int s_fx_accum;
+static int s_fx_below;
+static int s_aura_i = -1;
+static int s_sw_i = -1;
+static int s_bar_i = -1;
+static int s_spark_i = -1;
+static int s_spark_on;
+static int s_start_sw_done;
 
 static const int k_rings[] = {66, 82, 97, 866, 882, 898, 914, 930};
 static const char *k_props[] = {
@@ -62,6 +117,37 @@ static int mod_pos(int v, int m)
     return r;
 }
 
+static const pix_frame_t *named(const char *prefix, int index)
+{
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%s_%d", prefix, index);
+    return pix_find(buf);
+}
+
+static int count_prefix(const char *prefix)
+{
+    int n = 0;
+    while (n < 32 && named(prefix, n) != 0) {
+        n++;
+    }
+    return n;
+}
+
+static void paint_floor_row(const pix_frame_t *floor, int sy, int dy)
+{
+    for (int x = 0; x < TILE_W; x++) {
+        int sx = x % floor->w;
+        int idx = floor->idx[(size_t)sy * (size_t)floor->w + (size_t)sx];
+        if (idx <= 0 || idx >= floor->colors) {
+            continue;
+        }
+        const uint8_t *p = (const uint8_t *)floor->pal + (size_t)idx * 2;
+        uint8_t *out = s_tile + ((size_t)dy * TILE_W + (size_t)x) * 2;
+        out[0] = p[0];
+        out[1] = p[1];
+    }
+}
+
 static void paint_ground(void)
 {
     const pix_frame_t *grass = pix_find("gnd_grass");
@@ -77,7 +163,7 @@ static void paint_ground(void)
         if (blades > grass->h) {
             blades = grass->h;
         }
-        for (int y = 0; y < blades && GRASS_Y + y < TILE_H; y++) {
+        for (int y = 0; y < blades && GRASS_Y + y < TILE_PLAY_H; y++) {
             for (int x = 0; x < TILE_W; x++) {
                 int sx = x % period;
                 if (sx >= grass->w) {
@@ -100,17 +186,15 @@ static void paint_ground(void)
     if (floor == 0 || floor->w < 1 || floor->h < 1) {
         return;
     }
-    for (int y = 0; y < floor->h && GRASS_Y + BLADE_ROWS + y < TILE_H; y++) {
-        for (int x = 0; x < TILE_W; x++) {
-            int sx = x % floor->w;
-            int idx = floor->idx[(size_t)y * (size_t)floor->w + (size_t)sx];
-            if (idx <= 0 || idx >= floor->colors) {
-                continue;
-            }
-            const uint8_t *p = (const uint8_t *)floor->pal + (size_t)idx * 2;
-            uint8_t *out = s_tile + ((size_t)(GRASS_Y + BLADE_ROWS + y) * TILE_W + (size_t)x) * 2;
-            out[0] = p[0];
-            out[1] = p[1];
+    for (int y = 0; y < floor->h && GRASS_Y + BLADE_ROWS + y < TILE_PLAY_H; y++) {
+        paint_floor_row(floor, y, GRASS_Y + BLADE_ROWS + y);
+    }
+    /* Floor rows 8..23 are one checker cycle. The next rows continue
+       that cycle so the bottom 8 source pixels are floor, not a copy
+       of the last scanline. */
+    if (floor->h >= 16) {
+        for (int y = 0; y < VIEW_PAD; y++) {
+            paint_floor_row(floor, 8 + (y % 8), TILE_PLAY_H + y);
         }
     }
 }
@@ -140,8 +224,22 @@ int scene_prepare(void)
         pix_blit(s_tile, TILE_W, TILE_H, mid, 0, y, 0, TILE_H, 0);
     }
     paint_ground();
+    s_n_idle = count_prefix("idle");
+    s_n_trigger = count_prefix("idle_trigger");
+    s_n_spin = count_prefix("spindash");
+    s_n_slow = count_prefix("run_slow");
+    s_n_med = count_prefix("run_medium");
+    s_n_fast = count_prefix("run_fast");
+    s_n_rings = count_prefix("rings");
+    s_n_aura = count_prefix("fx_aura");
+    s_n_boot = count_prefix("fx_boot");
+    s_n_bar = count_prefix("fx_bar");
+    s_n_spark = count_prefix("fx_spark");
     ESP_LOGI(TAG, "tile ready far %s mid %s", far ? "yes" : "no", mid ? "yes" : "no");
-    ESP_LOGI(TAG, "aura blit %s", pix_find("fx_aura_0") ? "ready" : "missing");
+    ESP_LOGI(TAG, "cycles idle %d trigger %d spin %d run %d/%d/%d rings %d",
+             s_n_idle, s_n_trigger, s_n_spin, s_n_slow, s_n_med, s_n_fast, s_n_rings);
+    ESP_LOGI(TAG, "fx aura %d boot %d bar %d spark %d",
+             s_n_aura, s_n_boot, s_n_bar, s_n_spark);
     return 1;
 }
 
@@ -155,19 +253,256 @@ static void blit_anchor(uint8_t *frame, const pix_frame_t *fr, int x, int y)
     pix_blit(frame, SCENE_W, SCENE_H, fr, x + TILE_W, y, 1, SCENE_H, 1);
 }
 
-static const pix_frame_t *named(const char *prefix, int index)
+static int tag_count(int tag)
 {
-    char buf[20];
-    snprintf(buf, sizeof(buf), "%s_%d", prefix, index);
-    return pix_find(buf);
+    switch (tag) {
+    case TAG_IDLE:
+        return s_n_idle;
+    case TAG_TRIGGER:
+        return s_n_trigger;
+    case TAG_SPIN:
+        return s_n_spin;
+    case TAG_SLOW:
+        return s_n_slow;
+    case TAG_MED:
+        return s_n_med;
+    case TAG_FAST:
+        return s_n_fast;
+    default:
+        return 0;
+    }
+}
+
+static const char *tag_prefix(int tag)
+{
+    switch (tag) {
+    case TAG_TRIGGER:
+        return "idle_trigger";
+    case TAG_SPIN:
+        return "spindash";
+    case TAG_SLOW:
+        return "run_slow";
+    case TAG_MED:
+        return "run_medium";
+    case TAG_FAST:
+        return "run_fast";
+    default:
+        return "idle";
+    }
+}
+
+static int tag_is_run(int tag)
+{
+    return tag == TAG_SLOW || tag == TAG_MED || tag == TAG_FAST;
+}
+
+static void anim_tick(float speed, int rpm, int dt_ms)
+{
+    int tag;
+    if (speed < 1.0f && rpm > SPIN_RPM && s_n_spin > 0) {
+        s_idle_wait = 0;
+        s_triggering = 0;
+        tag = TAG_SPIN;
+    } else if (speed < 1.0f) {
+        if (s_triggering && s_n_trigger > 0) {
+            tag = TAG_TRIGGER;
+        } else {
+            tag = TAG_IDLE;
+            s_idle_wait += dt_ms;
+            if (s_idle_wait >= IDLE_TRIGGER_MS && s_n_trigger > 0) {
+                s_triggering = 1;
+                s_anim_i = 0;
+                s_anim_accum = 0;
+                tag = TAG_TRIGGER;
+            }
+        }
+    } else {
+        s_idle_wait = 0;
+        s_triggering = 0;
+        if (speed < SPEED_SLOW) {
+            tag = TAG_SLOW;
+        } else if (speed < SPEED_FAST) {
+            tag = TAG_MED;
+        } else {
+            tag = TAG_FAST;
+        }
+    }
+    if (tag_count(tag) < 1) {
+        return;
+    }
+    /* A run-to-run speed change waits until this cycle wraps. */
+    if (tag_is_run(tag) && tag_is_run(s_tag)) {
+        if (tag != s_tag) {
+            s_run_pending = tag;
+        }
+        tag = s_tag;
+        if (tag_count(tag) < 1) {
+            return;
+        }
+    } else {
+        s_run_pending = -1;
+    }
+    if (tag != s_tag) {
+        s_tag = tag;
+        s_anim_i = 0;
+        s_anim_accum = 0;
+        return;
+    }
+    s_anim_accum += dt_ms;
+    if (s_anim_accum < FX_FRAME_MS) {
+        return;
+    }
+    s_anim_accum -= FX_FRAME_MS;
+    if (s_anim_accum > FX_FRAME_MS) {
+        s_anim_accum = FX_FRAME_MS;
+    }
+    s_anim_i++;
+    if (s_anim_i < tag_count(s_tag)) {
+        return;
+    }
+    s_anim_i = 0;
+    if (s_tag == TAG_TRIGGER) {
+        s_triggering = 0;
+        s_tag = TAG_IDLE;
+        s_idle_wait = 0;
+    }
+    if (tag_is_run(s_run_pending) && s_run_pending != s_tag && tag_count(s_run_pending) > 0) {
+        s_tag = s_run_pending;
+        s_run_pending = -1;
+    }
+}
+
+static void fx_reset(void)
+{
+    s_fx_initiated = 0;
+    s_fx_phase = PH_IDLE;
+    s_fx_accum = 0;
+    s_fx_below = 0;
+    s_aura_i = -1;
+    s_sw_i = -1;
+    s_bar_i = -1;
+    s_start_sw_done = 0;
+}
+
+static int fx_vtec(int rpm)
+{
+    if (rpm >= VTEC_ON_RPM) {
+        return 1;
+    }
+    if (s_fx_phase == PH_RUN && rpm >= VTEC_OFF_RPM) {
+        return 1;
+    }
+    return 0;
+}
+
+static void fx_sync_spark(float speed)
+{
+    if (speed >= SPEED_FAST && s_n_spark > 0) {
+        if (s_spark_i < 0) {
+            s_spark_i = 0;
+        }
+        s_spark_on = 1;
+    } else {
+        s_spark_i = -1;
+        s_spark_on = 0;
+    }
+}
+
+static void fx_step_frame(void)
+{
+    if (s_spark_on && s_spark_i >= 0 && s_n_spark > 0) {
+        s_spark_i = (s_spark_i + 1) % s_n_spark;
+    }
+    if (s_fx_phase == PH_RUN) {
+        if (s_n_aura > 0 && s_aura_i >= 0) {
+            s_aura_i = (s_aura_i + 1) % s_n_aura;
+        }
+        if (!s_start_sw_done) {
+            if (s_n_boot > 0 && s_sw_i >= 0 && s_sw_i < s_n_boot - 1) {
+                s_sw_i++;
+            } else {
+                s_sw_i = -1;
+                s_start_sw_done = 1;
+            }
+        }
+    } else if (s_fx_phase == PH_END) {
+        if (s_n_boot > 0 && s_sw_i >= 0 && s_sw_i < s_n_boot - 1) {
+            s_sw_i++;
+        } else {
+            s_fx_phase = PH_BAR;
+            s_sw_i = -1;
+            s_bar_i = (s_n_bar > 0) ? 0 : -1;
+        }
+    } else if (s_fx_phase == PH_BAR) {
+        if (s_n_bar > 0 && s_bar_i >= 0 && s_bar_i < s_n_bar - 1) {
+            s_bar_i++;
+        } else {
+            fx_reset();
+        }
+    }
+}
+
+static void fx_tick(float speed, int rpm, int dt_ms)
+{
+    fx_sync_spark(speed);
+    if (fx_vtec(rpm)) {
+        s_fx_below = 0;
+        if (!s_fx_initiated || s_fx_phase != PH_RUN) {
+            s_fx_initiated = 1;
+            s_fx_phase = PH_RUN;
+            s_fx_accum = 0;
+            s_aura_i = (s_n_aura > 0) ? 0 : -1;
+            s_sw_i = (s_n_boot > 0) ? 0 : -1;
+            s_bar_i = -1;
+            s_start_sw_done = 0;
+            return;
+        }
+    } else if (s_fx_initiated && s_fx_phase == PH_RUN) {
+        s_fx_below += dt_ms;
+        if (s_fx_below >= BOOST_END_MS) {
+            s_fx_phase = PH_END;
+            s_fx_accum = 0;
+            s_aura_i = -1;
+            s_sw_i = (s_n_boot > 0) ? 0 : -1;
+            s_bar_i = -1;
+        }
+    } else if (s_fx_phase == PH_IDLE) {
+        s_fx_below = 0;
+    }
+    if (s_fx_phase == PH_IDLE && s_spark_i < 0) {
+        return;
+    }
+    s_fx_accum += dt_ms;
+    int steps = 0;
+    while (s_fx_accum >= FX_FRAME_MS && steps < 3) {
+        s_fx_accum -= FX_FRAME_MS;
+        fx_step_frame();
+        steps++;
+    }
+    if (s_fx_accum > FX_FRAME_MS * 3) {
+        s_fx_accum = FX_FRAME_MS * 2;
+    }
+}
+
+static void blit_add_fx(uint8_t *frame, const char *prefix, int index, int x, int y)
+{
+    if (index < 0) {
+        return;
+    }
+    pix_blit_add(frame, SCENE_W, SCENE_H, named(prefix, index), x, y, 1, SCENE_H);
+}
+
+static void copy_scrolled(uint8_t *frame, int src_y0, int src_y1, int off, int dst_y)
+{
+    gh_copy_rows(s_tile, TILE_W, src_y0, src_y1, off - VIEW_PAD, frame, SCENE_W, dst_y);
 }
 
 void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
                 int boost, uint32_t step, float dt_s)
 {
-    (void)rpm;
     (void)tps;
     (void)clt;
+    (void)boost;
     if (s_tile == 0 || frame == 0) {
         return;
     }
@@ -180,58 +515,60 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     if (dt_s > 0.05f) {
         dt_s = 0.05f;
     }
+    int dt_ms = (int)(dt_s * 1000.0f + 0.5f);
     /* Atom rate is 0.08 source px per 66 ms, times 5 so the world matches
        the zoom. The 0.05 s cap and the 0.25 / 0.60 / 1.0 parallax stay. */
     s_scroll += spd_kmh * (0.08f * (1000.0f / 66.0f) * 5.0f) * dt_s;
+    anim_tick(spd_kmh, rpm, dt_ms);
+    fx_tick(spd_kmh, rpm, dt_ms);
+
     int scroll = (int)s_scroll;
     int off_c = mod_pos((int)(s_scroll * 0.25f), TILE_W);
     int off_w = mod_pos((int)(s_scroll * 0.60f), TILE_W);
     int off_g = mod_pos(scroll, TILE_W);
     memset(frame, 0, (size_t)SCENE_W * SCENE_H * 2);
-    gh_copy_rows(s_tile, TILE_W, 0, HORIZON, off_c, frame, SCENE_W, 0);
-    gh_copy_rows(s_tile, TILE_W, HORIZON, GRASS_Y, off_w, frame, SCENE_W, HORIZON);
-    gh_copy_rows(s_tile, TILE_W, GRASS_Y, TILE_H, off_g, frame, SCENE_W, GRASS_Y);
+    /* Top brim continues the sky dither, on the cloud scroll. The top of
+       far_bg alternates one dither row and one flat row. */
+    for (int i = 0; i < VIEW_PAD; i++) {
+        int src = ((VIEW_PAD - i) & 1) ? 1 : 0;
+        copy_scrolled(frame, src, src + 1, off_c, i);
+    }
+    copy_scrolled(frame, 0, HORIZON, off_c, VIEW_PAD);
+    copy_scrolled(frame, HORIZON, GRASS_Y, off_w, HORIZON + VIEW_PAD);
+    copy_scrolled(frame, GRASS_Y, TILE_H, off_g, GRASS_Y + VIEW_PAD);
 
     for (int i = 0; i < 6; i++) {
-        blit_anchor(frame, pix_find(k_props[i]), k_prop_x[i] - off_g, FEET_Y);
+        blit_anchor(frame, pix_find(k_props[i]), k_prop_x[i] - off_g + VIEW_PAD, FEET_Y);
     }
 
-    const pix_frame_t *ring = named("rings", (int)(step % 8));
-    for (int i = 0; i < 8; i++) {
-        int x = k_rings[i] - scroll;
-        x = mod_pos(x, RING_PERIOD);
-        if (x > SCENE_W + 40) {
-            x -= RING_PERIOD;
+    if (s_n_rings > 0) {
+        int ring_i = (int)(step % (uint32_t)s_n_rings);
+        const pix_frame_t *ring = named("rings", ring_i);
+        for (int i = 0; i < 8; i++) {
+            int x = k_rings[i] - scroll + VIEW_PAD;
+            x = mod_pos(x, RING_PERIOD);
+            if (x > SCENE_W + 40) {
+                x -= RING_PERIOD;
+            }
+            if (x > -40 && x < SCENE_W + 40) {
+                pix_blit(frame, SCENE_W, SCENE_H, ring, x, RING_Y, 1, SCENE_H, 1);
+            }
         }
-        if (x > -40 && x < SCENE_W + 40) {
-            pix_blit(frame, SCENE_W, SCENE_H, ring, x, RING_Y, 1, SCENE_H, 1);
-        }
     }
 
-    const char *tag = "idle";
-    if (spd_kmh >= 80.0f) {
-        tag = "run_fast";
-    } else if (spd_kmh >= 40.0f) {
-        tag = "run_medium";
-    } else if (spd_kmh >= 1.0f) {
-        tag = "run_slow";
+    if (s_anim_i < 0) {
+        s_anim_i = 0;
     }
-    int anim = (tag[0] == 'i') ? 0 : (int)(step % 8);
-    pix_blit(frame, SCENE_W, SCENE_H, named(tag, anim), FEET_X, FEET_Y, 1, SCENE_H, 1);
+    if (s_anim_i >= tag_count(s_tag) && tag_count(s_tag) > 0) {
+        s_anim_i = tag_count(s_tag) - 1;
+    }
+    pix_blit(frame, SCENE_W, SCENE_H, named(tag_prefix(s_tag), s_anim_i),
+             FEET_X, FEET_Y, 1, SCENE_H, 1);
 
-    if (boost) {
-        /* Aura, barrier, and sparks are glows. The boot frames are a solid
-           spray (about half to two thirds filled), so a normal blit keeps
-           that shape instead of washing the center out to white. */
-        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_aura", (int)(step % 4)),
-                     AURA_X, AURA_Y, 1, SCENE_H);
-        pix_blit(frame, SCENE_W, SCENE_H, named("fx_boot", (int)(step % 6)),
-                 BOOT_X, BOOT_Y, 1, SCENE_H, 1);
-        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_bar", (int)(step % 4)),
-                     BAR_X, BAR_Y, 1, SCENE_H);
-        pix_blit_add(frame, SCENE_W, SCENE_H, named("fx_spark", (int)(step % 5)),
-                     SPARK_X, SPARK_Y, 1, SCENE_H);
-    }
+    blit_add_fx(frame, "fx_aura", s_aura_i, AURA_X, AURA_Y);
+    blit_add_fx(frame, "fx_boot", s_sw_i, BOOT_X, BOOT_Y);
+    blit_add_fx(frame, "fx_bar", s_bar_i, BAR_X, BAR_Y);
+    blit_add_fx(frame, "fx_spark", s_spark_i, SPARK_X, SPARK_Y);
 
     const pix_frame_t *hud = pix_find("hud_gauge");
     if (hud) {
