@@ -28,18 +28,24 @@ static const char *TAG = "scene";
 /* Screen tips from the Atom camera at feet (35, 91), shifted with him. */
 #define AURA_X (FEET_X + (66 - 35))
 #define AURA_Y (72 + VIEW_PAD)
-#define BOOT_X (FEET_X + (76 - 35))
-#define BOOT_Y (90 + VIEW_PAD)
+/* Shockwave plays once, at the aura tip, nudged forward. Sonic faces
+   right. The old shoe-line Y was 18 source px lower. */
+#define BOOT_X (AURA_X + 4)
+#define BOOT_Y AURA_Y
 #define BAR_X (FEET_X + (68 - 35))
 #define BAR_Y (72 + VIEW_PAD)
 #define SPARK_X (FEET_X + (22 - 35))
 #define SPARK_Y (88 + VIEW_PAD)
 #define RING_Y (78 + VIEW_PAD)
 #define RING_PERIOD 1536
-/* hud_gauge is 60x23. Top-left keeps the box centered on panel x 360
-   and the opaque bottom near panel y 655, inside the round bezel. */
+/* hud_gauge is 60x23. Two extra source rows is 10 panel pixels lower.
+   Opaque bottom stays inside the round bezel and the 144 frame. */
 #define HUD_X (34 + VIEW_PAD)
-#define HUD_Y (101 + VIEW_PAD)
+#define HUD_Y (101 + VIEW_PAD + 2)
+/* Atom HUD_BAR_POS is (+10, +4) from HUD_GAUGE_POS. gh_draw_hud_digits
+   then adds (+22, +4) itself. */
+#define HUD_BAR_DX 10
+#define HUD_BAR_DY 4
 
 #define FX_FRAME_MS 66
 #define IDLE_TRIGGER_MS 3500
@@ -49,6 +55,13 @@ static const char *TAG = "scene";
 #define SPEED_SLOW 40.0f
 #define SPEED_FAST 80.0f
 #define SPIN_RPM 1200
+/* A one-frame dip under 1 km/h must not snap a run into idle or spindash. */
+#define POSE_HOLD_MS 200
+#define SONIC_FRONT_DX 19
+#define RING_FRONT (FEET_X + SONIC_FRONT_DX)
+#define RING_FPS_MS 33
+#define SPARKLE_N 8
+#define FIELD_RINGS 8
 
 enum {
     TAG_IDLE = 0,
@@ -62,7 +75,6 @@ enum {
 enum {
     PH_IDLE = 0,
     PH_RUN,
-    PH_END,
     PH_BAR
 };
 
@@ -76,6 +88,7 @@ static int s_n_slow;
 static int s_n_med;
 static int s_n_fast;
 static int s_n_rings;
+static int s_n_sparkle;
 static int s_n_aura;
 static int s_n_boot;
 static int s_n_bar;
@@ -87,6 +100,19 @@ static int s_anim_accum;
 static int s_idle_wait;
 static int s_triggering;
 static int s_run_pending = -1;
+static int s_below_ms;
+
+static int s_ring_seen;
+static int s_ring_got;
+static int s_ring_total;
+
+static struct {
+    int x;
+    int y;
+    int frame;
+    int acc;
+    int live;
+} s_sparkle[SPARKLE_N];
 
 static int s_fx_phase = PH_IDLE;
 static int s_fx_initiated;
@@ -241,13 +267,15 @@ int scene_prepare(void)
     s_n_med = count_prefix("run_medium");
     s_n_fast = count_prefix("run_fast");
     s_n_rings = count_prefix("rings");
+    s_n_sparkle = count_prefix("rings_sparkle");
     s_n_aura = count_prefix("fx_aura");
     s_n_boot = count_prefix("fx_boot");
     s_n_bar = count_prefix("fx_bar");
     s_n_spark = count_prefix("fx_spark");
     ESP_LOGI(TAG, "tile ready far %s mid %s", far ? "yes" : "no", mid ? "yes" : "no");
-    ESP_LOGI(TAG, "cycles idle %d trigger %d spin %d run %d/%d/%d rings %d",
-             s_n_idle, s_n_trigger, s_n_spin, s_n_slow, s_n_med, s_n_fast, s_n_rings);
+    ESP_LOGI(TAG, "cycles idle %d trigger %d spin %d run %d/%d/%d rings %d sparkle %d",
+             s_n_idle, s_n_trigger, s_n_spin, s_n_slow, s_n_med, s_n_fast,
+             s_n_rings, s_n_sparkle);
     ESP_LOGI(TAG, "fx aura %d boot %d bar %d spark %d",
              s_n_aura, s_n_boot, s_n_bar, s_n_spark);
     return 1;
@@ -309,7 +337,17 @@ static int tag_is_run(int tag)
 static void anim_tick(float speed, int rpm, int dt_ms)
 {
     int tag;
-    if (speed < 1.0f && rpm > SPIN_RPM && s_n_spin > 0) {
+    int hold_run;
+    if (speed < 1.0f) {
+        s_below_ms += dt_ms;
+    } else {
+        s_below_ms = 0;
+    }
+    /* Keep the run cycle through a short dip. Spindash still needs a real stop. */
+    hold_run = tag_is_run(s_tag) && speed < 1.0f && s_below_ms < POSE_HOLD_MS;
+    if (hold_run) {
+        tag = s_tag;
+    } else if (speed < 1.0f && rpm > SPIN_RPM && s_n_spin > 0) {
         s_idle_wait = 0;
         s_triggering = 0;
         tag = TAG_SPIN;
@@ -435,14 +473,6 @@ static void fx_step_frame(void)
                 s_start_sw_done = 1;
             }
         }
-    } else if (s_fx_phase == PH_END) {
-        if (s_n_boot > 0 && s_sw_i >= 0 && s_sw_i < s_n_boot - 1) {
-            s_sw_i++;
-        } else {
-            s_fx_phase = PH_BAR;
-            s_sw_i = -1;
-            s_bar_i = (s_n_bar > 0) ? 0 : -1;
-        }
     } else if (s_fx_phase == PH_BAR) {
         if (s_n_bar > 0 && s_bar_i >= 0 && s_bar_i < s_n_bar - 1) {
             s_bar_i++;
@@ -470,11 +500,12 @@ static void fx_tick(float speed, int rpm, int dt_ms)
     } else if (s_fx_initiated && s_fx_phase == PH_RUN) {
         s_fx_below += dt_ms;
         if (s_fx_below >= BOOST_END_MS) {
-            s_fx_phase = PH_END;
+            /* One shockwave at the start. The end goes straight to the barrier. */
+            s_fx_phase = PH_BAR;
             s_fx_accum = 0;
             s_aura_i = -1;
-            s_sw_i = (s_n_boot > 0) ? 0 : -1;
-            s_bar_i = -1;
+            s_sw_i = -1;
+            s_bar_i = (s_n_bar > 0) ? 0 : -1;
         }
     } else if (s_fx_phase == PH_IDLE) {
         s_fx_below = 0;
@@ -507,6 +538,81 @@ static void copy_scrolled(uint8_t *frame, int src_y0, int src_y1, int off, int d
     gh_copy_rows(s_tile, TILE_W, src_y0, src_y1, off - VIEW_PAD, frame, SCENE_W, dst_y);
 }
 
+static int ring_x(int world, int scroll)
+{
+    return mod_pos(world - scroll + VIEW_PAD, RING_PERIOD);
+}
+
+static void spawn_sparkle(int x, int y)
+{
+    int slot = -1;
+    int i;
+    if (s_n_sparkle < 1) {
+        return;
+    }
+    for (i = 0; i < SPARKLE_N; i++) {
+        if (!s_sparkle[i].live) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+    }
+    s_sparkle[slot].x = x;
+    s_sparkle[slot].y = y;
+    s_sparkle[slot].frame = 0;
+    s_sparkle[slot].acc = 0;
+    s_sparkle[slot].live = 1;
+}
+
+static void step_sparkles(int dt_ms)
+{
+    int i;
+    for (i = 0; i < SPARKLE_N; i++) {
+        if (!s_sparkle[i].live) {
+            continue;
+        }
+        s_sparkle[i].acc += dt_ms;
+        while (s_sparkle[i].acc >= RING_FPS_MS) {
+            s_sparkle[i].acc -= RING_FPS_MS;
+            s_sparkle[i].frame++;
+        }
+        if (s_n_sparkle < 1 || s_sparkle[i].frame >= s_n_sparkle) {
+            s_sparkle[i].live = 0;
+        }
+    }
+}
+
+/* A ring counts when its scrolled centre crosses Sonic's front.
+   _ring_seen clears once the centre wraps past the front, so a later
+   lap increments again. _ring_got stays set, so the sprite stays hidden. */
+static void collect_rings(int scroll)
+{
+    int mask = 0;
+    int i;
+    int gained;
+    int n;
+    for (i = 0; i < FIELD_RINGS; i++) {
+        if (ring_x(k_rings[i], scroll) <= RING_FRONT) {
+            mask |= 1 << i;
+        }
+    }
+    gained = mask & ~s_ring_seen;
+    n = 0;
+    for (i = 0; i < FIELD_RINGS; i++) {
+        if ((gained >> i) & 1) {
+            n++;
+            spawn_sparkle(ring_x(k_rings[i], scroll), RING_Y);
+        }
+    }
+    if (n > 0) {
+        s_ring_total = (s_ring_total + n) % 1000;
+    }
+    s_ring_seen = mask;
+    s_ring_got |= gained;
+}
+
 void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
                 int boost, uint32_t step, float dt_s)
 {
@@ -533,6 +639,8 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     fx_tick(spd_kmh, rpm, dt_ms);
 
     int scroll = (int)s_scroll;
+    collect_rings(scroll);
+    step_sparkles(dt_ms);
     int off_c = mod_pos((int)(s_scroll * 0.25f), TILE_W);
     int off_w = mod_pos((int)(s_scroll * 0.60f), TILE_W);
     int off_g = mod_pos(scroll, TILE_W);
@@ -554,15 +662,29 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     if (s_n_rings > 0) {
         int ring_i = (int)(step % (uint32_t)s_n_rings);
         const pix_frame_t *ring = named("rings", ring_i);
-        for (int i = 0; i < 8; i++) {
-            int x = k_rings[i] - scroll + VIEW_PAD;
-            x = mod_pos(x, RING_PERIOD);
+        for (int i = 0; i < FIELD_RINGS; i++) {
+            int x;
+            if ((s_ring_got >> i) & 1) {
+                continue;
+            }
+            x = ring_x(k_rings[i], scroll);
             if (x > SCENE_W + 40) {
                 x -= RING_PERIOD;
             }
             if (x > -40 && x < SCENE_W + 40) {
                 pix_blit(frame, SCENE_W, SCENE_H, ring, x, RING_Y, 1, SCENE_H, 1);
             }
+        }
+    }
+    if (s_n_sparkle > 0) {
+        for (int i = 0; i < SPARKLE_N; i++) {
+            const pix_frame_t *sp;
+            if (!s_sparkle[i].live) {
+                continue;
+            }
+            sp = named("rings_sparkle", s_sparkle[i].frame);
+            pix_blit(frame, SCENE_W, SCENE_H, sp, s_sparkle[i].x, s_sparkle[i].y,
+                     1, SCENE_H, 1);
         }
     }
 
@@ -584,4 +706,6 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     if (hud) {
         pix_blit(frame, SCENE_W, SCENE_H, hud, HUD_X, HUD_Y, 0, SCENE_H, 1);
     }
+    gh_draw_hud_digits(frame, SCENE_W, SCENE_H,
+                       HUD_X + HUD_BAR_DX, HUD_Y + HUD_BAR_DY, s_ring_total);
 }

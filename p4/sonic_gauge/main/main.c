@@ -29,6 +29,10 @@
 
 static const char *TAG = "sonic";
 
+static int s_hold_ok;
+static int s_hold_rpm;
+static float s_hold_spd;
+
 #define DST 720
 #define SCALE 5
 #define ORIGIN ((DST - SCENE_W * SCALE) / 2)
@@ -158,12 +162,19 @@ void app_main(void)
         radio_sample_t sample;
         radio_sample(&sample);
         int fresh = sample.seen && sample.age_ms <= 500;
-        int rpm = fresh ? sample.rpm : 0;
-        float spd = fresh ? sample.spd_kmh : 0;
+        /* A stale gap used to force rpm and speed to 0, so a sweep hitch
+           froze Sonic and the scroll. Keep the last live pair for the scene.
+           The log still prints the sample's real age. */
+        if (fresh) {
+            s_hold_rpm = sample.rpm;
+            s_hold_spd = sample.spd_kmh;
+            s_hold_ok = 1;
+        }
+        int rpm = s_hold_ok ? s_hold_rpm : 0;
+        float spd = s_hold_ok ? s_hold_spd : 0.0f;
         int tps = fresh ? sample.tps : 0;
         int clt = fresh ? sample.clt : 0;
         uint32_t anim = (uint32_t)(t0 / ANIM_US);
-        /* Boost phase lives in the scene. rpm is already 0 when the sample is stale. */
         scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
         if (!fresh && sample.seen) {
             gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
