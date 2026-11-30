@@ -25,3 +25,16 @@ void face_split(int64_t *zoom, int64_t *sweep, int64_t *plate, int64_t *digits);
 /* Cap-table pixels, whether the speed sprite is in internal RAM, and
    whether digits rebuild from row runs. */
 void face_mem(unsigned *baked_px, int *sprite_iram, int *row_runs);
+
+/* Degrees of sweep applied in one present. 1 after the opening. */
+void face_set_catchup(int max_degrees);
+
+/* 1 when the drawn arc has reached the rpm last passed to the blend. */
+int face_caught_up(void);
+
+/* -2,-2,-2 follows the live speed. -1 hides that reel. 0..9 forces it. */
+void face_set_readout(int hundreds, int tens, int ones);
+
+/* Hide every RPM mark, then let the sweep fade each one in. */
+void face_marks_begin(void);
+void face_marks_end(void);

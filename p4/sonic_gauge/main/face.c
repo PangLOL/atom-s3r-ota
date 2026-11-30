@@ -137,6 +137,25 @@ static int s_cap_baked;
 static int s_heavy_sw;
 static int s_digits_synced;
 static int s_plate_red;
+static int s_tgt = -1;
+static int s_step_limit = 1;
+static unsigned s_span_lo;
+static unsigned s_span_hi;
+static int s_force_reels;
+static int s_fr[3];
+static int s_marks_on;
+static uint8_t s_mark_a[9];
+static int s_mark_at[9];
+
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    uint16_t bkt;
+    uint32_t sw;
+} mark_px_t;
+
+static mark_px_t *s_mark[9];
+static unsigned s_mark_n[9];
 static int s_w_cap = -1;
 static int s_r_cap = -1;
 static uint16_t *s_out_fb;
@@ -299,6 +318,8 @@ static int parse(const uint8_t *raw, unsigned long len)
 static int bake_live(void);
 static void build_sprite(void);
 static void rebuild_sprite(int kmh);
+static void build_marks(void);
+static void apply_marks(void);
 static uint32_t over_bgra(uint32_t dst, uint32_t src);
 static void bake_cap_buckets(void);
 static void build_caps(void);
@@ -371,6 +392,7 @@ int face_prepare(void)
     }
     build_sprite();
     build_caps();
+    build_marks();
     open_ppa();
     s_ready = 1;
     ESP_LOGI(TAG, "saber white %u red %u baked %u sprite %dx%d %s runs %s ppa %s",
@@ -902,38 +924,54 @@ static void write_digit(int place, int dig, int clear)
     }
 }
 
-static void rebuild_sprite(int kmh)
+static void rebuild_reels(int d0, int d1, int d2)
 {
     int next[3];
     int i;
     if (s_sprite == 0) {
         return;
     }
-    next[0] = kmh / 100;
-    next[1] = (kmh / 10) % 10;
-    next[2] = kmh % 10;
+    next[0] = d0;
+    next[1] = d1;
+    next[2] = d2;
     if (s_place_d[0] == next[0] && s_place_d[1] == next[1] && s_place_d[2] == next[2]) {
-        s_shown_kmh = kmh;
         return;
     }
     /* Digits overlap each other and KM/H, so clear the readout and draw
        it once, back to front. */
     memset(s_sprite, 0, (size_t)s_sp_w * (size_t)s_sp_h * 4u);
     if (s_runs_ready) {
-        blit_runs(s_drun[next[0]], s_drun_n[next[0]], s_dcol[next[0]], 0);
-        blit_runs(s_drun[next[1]], s_drun_n[next[1]], s_dcol[next[1]], 65);
-        blit_runs(s_drun[next[2]], s_drun_n[next[2]], s_dcol[next[2]], 130);
+        for (i = 0; i < 3; i++) {
+            if (next[i] >= 0 && next[i] <= 9) {
+                blit_runs(s_drun[next[i]], s_drun_n[next[i]], s_dcol[next[i]], i * 65);
+            }
+        }
         blit_runs(s_krun, s_krun_n, s_kcol, 0);
     } else {
         for (i = 0; i < 3; i++) {
-            write_digit(i, next[i], 0);
+            if (next[i] >= 0 && next[i] <= 9) {
+                write_digit(i, next[i], 0);
+            }
         }
         plot_sprite(s_kmh, s_kmh_n, 0);
     }
     for (i = 0; i < 3; i++) {
         s_place_d[i] = next[i];
     }
-    s_shown_kmh = kmh;
+    if (d0 >= 0 && d1 >= 0 && d2 >= 0) {
+        s_shown_kmh = d0 * 100 + d1 * 10 + d2;
+    }
+}
+
+static void rebuild_sprite(int kmh)
+{
+    if (kmh < 0) {
+        kmh = 0;
+    }
+    if (kmh > 999) {
+        kmh = 999;
+    }
+    rebuild_reels(kmh / 100, (kmh / 10) % 10, kmh % 10);
 }
 
 /* A degree step already fills the spare under 33 ms. Keep the old speed
@@ -941,6 +979,10 @@ static void rebuild_sprite(int kmh)
 static void digits_sync(int kmh)
 {
     s_digits_synced = 1;
+    if (s_force_reels) {
+        rebuild_reels(s_fr[0], s_fr[1], s_fr[2]);
+        return;
+    }
     if (s_shown_kmh == kmh) {
         return;
     }
@@ -1072,15 +1114,296 @@ static void mark_sw(int bkt0, int w0, int r0, int tip0, int x0, int y0)
                   || s_tip_x != x0 || s_tip_y != y0);
 }
 
-/* One degree toward want. A radio jump catches up over later presents
-   instead of stamping every missed degree on this one. */
+static uint32_t list_bgra(const uint8_t *pix)
+{
+    return (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
+}
+
+static int bkt_of_index(unsigned idx)
+{
+    int lo = 0;
+    int hi = (int)BUCKETS - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (idx < s_woff[mid + 1]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+typedef struct {
+    uint32_t key;
+    uint32_t idx;
+} sw_key_t;
+
+static int cmp_sw_key(const void *a, const void *b)
+{
+    uint32_t ka = ((const sw_key_t *)a)->key;
+    uint32_t kb = ((const sw_key_t *)b)->key;
+    if (ka < kb) {
+        return -1;
+    }
+    if (ka > kb) {
+        return 1;
+    }
+    return 0;
+}
+
+static int nearest_mark(float travel)
+{
+    float v = travel / 33.75f;
+    float wrap = 360.0f / 33.75f;
+    int best = 0;
+    float bestd = 99.0f;
+    int k;
+    for (k = 0; k < 9; k++) {
+        float d = v - (float)k;
+        if (d < 0.0f) {
+            d = -d;
+        }
+        if (k == 0) {
+            float w = v - wrap;
+            if (w < 0.0f) {
+                w = -w;
+            }
+            if (w < d) {
+                d = w;
+            }
+        }
+        if (d < bestd) {
+            bestd = d;
+            best = k;
+        }
+    }
+    if (bestd > 0.85f) {
+        return -1;
+    }
+    return best;
+}
+
+/* Group tick and numeral pixels by the 0–8 mark they belong to, so the
+   opening can fade each one in as the arc arrives. */
+static void build_marks(void)
+{
+    sw_key_t *keys;
+    unsigned nkeys = s_white_n;
+    unsigned i;
+    unsigned counts[9];
+    int y;
+    int m;
+    if (s_over == 0 || s_white == 0 || s_white_n == 0) {
+        return;
+    }
+    keys = malloc((size_t)nkeys * sizeof(sw_key_t));
+    if (keys == 0) {
+        return;
+    }
+    for (i = 0; i < nkeys; i++) {
+        unsigned x = rd16(s_white + i * 8u);
+        unsigned yy = rd16(s_white + i * 8u + 2u);
+        keys[i].key = (yy << 16) | x;
+        keys[i].idx = i;
+    }
+    qsort(keys, nkeys, sizeof(sw_key_t), cmp_sw_key);
+    memset(counts, 0, sizeof(counts));
+    for (y = 0; y < FACE_W; y++) {
+        int x;
+        for (x = 0; x < FACE_W; x++) {
+            uint32_t top = px_bgra(s_over + ((size_t)y * FACE_W + (size_t)x) * 4u);
+            float ang;
+            float travel;
+            int mark;
+            if ((top >> 24) < 16u) {
+                continue;
+            }
+            ang = atan2f(360.0f - ((float)y + 0.5f), ((float)x + 0.5f) - 360.0f) * (180.0f / 3.14159265f);
+            if (ang < 0.0f) {
+                ang += 360.0f;
+            }
+            travel = fmodf(225.728f - ang, 360.0f);
+            if (travel < 0.0f) {
+                travel += 360.0f;
+            }
+            mark = nearest_mark(travel);
+            if (mark >= 0) {
+                counts[mark]++;
+            }
+        }
+    }
+    for (m = 0; m < 9; m++) {
+        if (counts[m] == 0) {
+            continue;
+        }
+        s_mark[m] = psram((size_t)counts[m] * sizeof(mark_px_t));
+        if (s_mark[m] == 0) {
+            free(keys);
+            return;
+        }
+        counts[m] = 0;
+    }
+    for (y = 0; y < FACE_W; y++) {
+        int x;
+        for (x = 0; x < FACE_W; x++) {
+            uint32_t top = px_bgra(s_over + ((size_t)y * FACE_W + (size_t)x) * 4u);
+            float ang;
+            float travel;
+            int mark;
+            mark_px_t *px;
+            sw_key_t probe;
+            sw_key_t *found;
+            if ((top >> 24) < 16u) {
+                continue;
+            }
+            ang = atan2f(360.0f - ((float)y + 0.5f), ((float)x + 0.5f) - 360.0f) * (180.0f / 3.14159265f);
+            if (ang < 0.0f) {
+                ang += 360.0f;
+            }
+            travel = fmodf(225.728f - ang, 360.0f);
+            if (travel < 0.0f) {
+                travel += 360.0f;
+            }
+            mark = nearest_mark(travel);
+            if (mark < 0 || s_mark[mark] == 0) {
+                continue;
+            }
+            px = &s_mark[mark][counts[mark]++];
+            px->x = (uint16_t)x;
+            px->y = (uint16_t)y;
+            px->bkt = 0xFFFF;
+            px->sw = 0;
+            probe.key = ((uint32_t)y << 16) | (uint32_t)x;
+            probe.idx = 0;
+            found = bsearch(&probe, keys, nkeys, sizeof(sw_key_t), cmp_sw_key);
+            if (found) {
+                px->sw = found->idx;
+                px->bkt = (uint16_t)bkt_of_index(found->idx);
+            }
+        }
+    }
+    free(keys);
+    for (m = 0; m < 9; m++) {
+        s_mark_n[m] = counts[m];
+        s_mark_at[m] = (int)((float)m * 33.75f + 0.728f);
+        if (s_mark_at[m] > (int)BUCKETS - 1) {
+            s_mark_at[m] = (int)BUCKETS - 1;
+        }
+    }
+    ESP_LOGI(TAG, "marks %u %u %u %u %u %u %u %u %u",
+             s_mark_n[0], s_mark_n[1], s_mark_n[2], s_mark_n[3], s_mark_n[4],
+             s_mark_n[5], s_mark_n[6], s_mark_n[7], s_mark_n[8]);
+}
+
+static void write_mark_px(const mark_px_t *px, unsigned fade)
+{
+    size_t o = ((size_t)px->y * FACE_W + (size_t)px->x) * 4u;
+    uint32_t under = px_bgra(s_under + o);
+    uint32_t top = px_bgra(s_over + o);
+    int lit = px->bkt != 0xFFFF && s_bkt >= 0 && (int)px->bkt <= s_bkt;
+    uint32_t base_w = under;
+    uint32_t base_r = under;
+    unsigned oa;
+    if (lit) {
+        base_w = over_bgra(under, list_bgra(s_white + px->sw * 8u));
+        base_r = over_bgra(under, list_bgra(s_red + px->sw * 8u));
+    }
+    if (fade >= 255u) {
+        if (px->bkt == 0xFFFF) {
+            uint32_t c = over_bgra(under, top);
+            *live_px(s_live_w, px->x, px->y) = c;
+            *live_px(s_live_r, px->x, px->y) = c;
+        } else if (lit) {
+            *live_px(s_live_w, px->x, px->y) = s_w_on[px->sw];
+            *live_px(s_live_r, px->x, px->y) = s_r_on[px->sw];
+        } else {
+            *live_px(s_live_w, px->x, px->y) = s_w_off[px->sw];
+            *live_px(s_live_r, px->x, px->y) = s_r_off[px->sw];
+        }
+        return;
+    }
+    oa = (unsigned)(top >> 24) * fade / 255u;
+    top = (top & 0x00ffffffu) | (oa << 24);
+    *live_px(s_live_w, px->x, px->y) = (oa == 0u) ? base_w : over_bgra(base_w, top);
+    *live_px(s_live_r, px->x, px->y) = (oa == 0u) ? base_r : over_bgra(base_r, top);
+}
+
+static int mark_in_span(int m)
+{
+    unsigned i;
+    if (s_span_hi <= s_span_lo) {
+        return 0;
+    }
+    for (i = 0; i < s_mark_n[m]; i++) {
+        uint32_t sw = s_mark[m][i].sw;
+        if (s_mark[m][i].bkt != 0xFFFF && sw >= s_span_lo && sw < s_span_hi) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void paint_mark(int m, unsigned fade)
+{
+    unsigned i;
+    for (i = 0; i < s_mark_n[m]; i++) {
+        write_mark_px(&s_mark[m][i], fade);
+    }
+}
+
+static void apply_marks(void)
+{
+    int m;
+    if (!s_marks_on) {
+        return;
+    }
+    for (m = 0; m < 9; m++) {
+        int paint = 0;
+        if (s_mark_n[m] == 0) {
+            continue;
+        }
+        if (s_mark_a[m] > 0 && s_mark_a[m] < 255) {
+            if (s_mark_a[m] < 170) {
+                s_mark_a[m] = (uint8_t)(s_mark_a[m] + 85);
+            } else {
+                s_mark_a[m] = 255;
+            }
+            paint = 1;
+        } else if (s_bkt >= s_mark_at[m] && s_mark_a[m] == 0) {
+            s_mark_a[m] = 85;
+            paint = 1;
+        } else if (s_mark_a[m] == 0 && mark_in_span(m)) {
+            paint = 1;
+        }
+        if (paint) {
+            paint_mark(m, s_mark_a[m]);
+        }
+    }
+}
+
+/* At most s_step_limit degrees toward want. Normal play is 1, so a radio
+   jump cannot stamp the whole arc in one present. The opening may raise it. */
 static int approach_bkt(int have, int want)
 {
+    int lim = s_step_limit;
+    int d;
+    if (lim < 1) {
+        lim = 1;
+    }
     if (want > have) {
-        return have + 1;
+        d = want - have;
+        if (d > lim) {
+            d = lim;
+        }
+        return have + d;
     }
     if (want < have) {
-        return have - 1;
+        d = have - want;
+        if (d > lim) {
+            d = lim;
+        }
+        return have - d;
     }
     return have;
 }
@@ -1115,6 +1438,9 @@ static void sync_live(int rpm)
             to = (int)BUCKETS - 1;
         }
     }
+    s_tgt = to;
+    s_span_lo = 0;
+    s_span_hi = 0;
     step = approach_bkt(s_bkt, to);
     /* Caught up: same plate choice as before. While chasing, follow the
        degree that is actually on the plates. */
@@ -1139,10 +1465,14 @@ static void sync_live(int rpm)
         }
         if (step != s_bkt) {
             if (step > s_bkt) {
-                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[step + 1], 1);
+                s_span_lo = s_woff[s_bkt + 1];
+                s_span_hi = s_woff[step + 1];
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_span_lo, s_span_hi, 1);
                 apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[step + 1], 1);
             } else {
-                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[step + 1], s_woff[s_bkt + 1], 0);
+                s_span_lo = s_woff[step + 1];
+                s_span_hi = s_woff[s_bkt + 1];
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_span_lo, s_span_hi, 0);
                 apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[step + 1], s_roff[s_bkt + 1], 0);
             }
             s_bkt = step;
@@ -1156,6 +1486,7 @@ static void sync_live(int rpm)
         }
         s_cap_bucket = step;
         mark_sw(bkt0, w0, r0, tip0, x0, y0);
+        apply_marks();
         return;
     }
     if (step >= 0) {
@@ -1173,10 +1504,14 @@ static void sync_live(int rpm)
     }
     if (step != s_bkt) {
         if (step > s_bkt) {
-            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[step + 1], 1);
+            s_span_lo = s_woff[s_bkt + 1];
+            s_span_hi = s_woff[step + 1];
+            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_span_lo, s_span_hi, 1);
             apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[step + 1], 1);
         } else {
-            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[step + 1], s_woff[s_bkt + 1], 0);
+            s_span_lo = s_woff[step + 1];
+            s_span_hi = s_woff[s_bkt + 1];
+            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_span_lo, s_span_hi, 0);
             apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[step + 1], s_roff[s_bkt + 1], 0);
         }
         s_bkt = step;
@@ -1190,6 +1525,7 @@ static void sync_live(int rpm)
         s_tip_on = 1;
     }
     mark_sw(bkt0, w0, r0, tip0, x0, y0);
+    apply_marks();
 }
 
 /* One round cap, built once from the cross-section. Only the forward half
@@ -1424,6 +1760,54 @@ static int face_kmh(float spd_kmh)
         kmh = 999;
     }
     return kmh;
+}
+
+void face_set_catchup(int max_degrees)
+{
+    if (max_degrees < 1) {
+        max_degrees = 1;
+    }
+    if (max_degrees > 8) {
+        max_degrees = 8;
+    }
+    s_step_limit = max_degrees;
+}
+
+int face_caught_up(void)
+{
+    return s_bkt == s_tgt;
+}
+
+void face_set_readout(int hundreds, int tens, int ones)
+{
+    if (hundreds == -2) {
+        s_force_reels = 0;
+        return;
+    }
+    s_force_reels = 1;
+    s_fr[0] = hundreds;
+    s_fr[1] = tens;
+    s_fr[2] = ones;
+}
+
+void face_marks_begin(void)
+{
+    int m;
+    memset(s_mark_a, 0, sizeof(s_mark_a));
+    s_marks_on = 1;
+    for (m = 0; m < 9; m++) {
+        paint_mark(m, 0);
+    }
+}
+
+void face_marks_end(void)
+{
+    int m;
+    for (m = 0; m < 9; m++) {
+        s_mark_a[m] = 255;
+        paint_mark(m, 255);
+    }
+    s_marks_on = 0;
 }
 
 void face_mem(unsigned *baked_px, int *sprite_iram, int *row_runs)

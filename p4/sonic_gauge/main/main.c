@@ -11,6 +11,9 @@
  * zoomed: the PPA scaler is bilinear and would blur these pixels. The
  * PPA blends the static plates. The sweep and the speed digits stay on
  * the CPU. Samples are the 16-byte gauge-link packet.
+ *
+ * Boot shows the clay splash from the splash partition, fades it to black,
+ * fades the empty dial up, then plays the opening before live operation.
  */
 
 #include <string.h>
@@ -30,6 +33,7 @@
 #include "pix6.h"
 #include "radio.h"
 #include "scene.h"
+#include "splash.h"
 
 static const char *TAG = "sonic";
 
@@ -42,9 +46,22 @@ static float s_hold_spd;
 #define ORIGIN ((DST - SCENE_W * SCALE) / 2)
 #define FRAME_US 33333
 #define ANIM_US 66667
+#define FADE_FRAMES 12
+#define INTRO_STEP 5
+#define SPIN_FRAMES 39
+#define FLASH_FRAMES 8
+#define SETTLE_FRAMES 45
 
 extern const uint8_t pixidx_bin_start[] asm("_binary_pixidx_bin_start");
 extern const uint8_t pixidx_bin_end[] asm("_binary_pixidx_bin_end");
+
+static esp_lcd_panel_handle_t s_panel;
+static uint8_t *s_play;
+static void *s_fb[2];
+static int s_which;
+static int s_primed;
+static int s_tach_ok;
+static int s_radio_ok;
 
 static void expand_row(const uint8_t *src, uint16_t *line)
 {
@@ -101,57 +118,116 @@ static void wait_until(int64_t deadline)
     }
 }
 
+static void present_fb(uint16_t *fb)
+{
+    esp_err_t err;
+    if (s_panel == 0 || fb == 0) {
+        return;
+    }
+    err = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DST, DST, fb);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
+    } else {
+        s_which ^= 1;
+    }
+}
+
+/* tach_* drives the dial. scene_* drives Sonic. They differ during the opening. */
+static void render_gauge(uint16_t *dest, int tach_rpm, float tach_spd,
+                         int scene_rpm, float scene_spd, int tps, int clt,
+                         uint32_t anim, float dt, int fresh, int seen)
+{
+    if (s_panel && s_tach_ok && !s_primed) {
+        scene_draw(s_play, scene_rpm, scene_spd, tps, clt, 0, anim, dt);
+        if (!fresh && seen) {
+            gh_fill_rect(s_play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
+        }
+        face_zoom(s_play);
+        s_primed = 1;
+    }
+    if (s_panel && s_tach_ok && s_primed) {
+        if (!face_blend_begin(dest, tach_rpm, tach_spd)) {
+            scene_draw(s_play, scene_rpm, scene_spd, tps, clt, 0, anim, dt);
+            zoom_frame(s_play, dest);
+        } else {
+            scene_draw(s_play, scene_rpm, scene_spd, tps, clt, 0, anim, dt);
+            if (!fresh && seen) {
+                gh_fill_rect(s_play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
+            }
+            face_zoom(s_play);
+            face_blend_end(dest, tach_spd);
+        }
+    } else if (s_panel) {
+        scene_draw(s_play, scene_rpm, scene_spd, tps, clt, 0, anim, dt);
+        if (!fresh && seen) {
+            gh_fill_rect(s_play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
+        }
+        zoom_frame(s_play, dest);
+    }
+}
+
+static int reel_digit(int frame, int land, int step)
+{
+    if (frame >= land) {
+        return 7;
+    }
+    if (step < 1) {
+        step = 1;
+    }
+    return (frame * step + 3) % 10;
+}
+
+static float smooth(float u)
+{
+    if (u < 0.0f) {
+        u = 0.0f;
+    }
+    if (u > 1.0f) {
+        u = 1.0f;
+    }
+    return u * u * (3.0f - 2.0f * u);
+}
+
+static void sample_live(int *rpm, float *spd, int *tps, int *clt, int *fresh, int *seen)
+{
+    radio_sample_t sample;
+    radio_sample(&sample);
+    *seen = sample.seen;
+    *fresh = sample.seen && sample.age_ms <= 500;
+    if (*fresh) {
+        s_hold_rpm = sample.rpm;
+        s_hold_spd = sample.spd_kmh;
+        s_hold_ok = 1;
+    }
+    *rpm = s_hold_ok ? s_hold_rpm : 0;
+    *spd = s_hold_ok ? s_hold_spd : 0.0f;
+    *tps = *fresh ? sample.tps : 0;
+    *clt = *fresh ? sample.clt : 0;
+}
+
+static void pace(int64_t *next, int64_t t0, int64_t *draw_max, int *presents, int *overruns)
+{
+    int64_t draw_us = esp_timer_get_time() - t0;
+    if (draw_us > *draw_max) {
+        *draw_max = draw_us;
+    }
+    (*presents)++;
+    *next += FRAME_US;
+    if (esp_timer_get_time() > *next) {
+        int64_t late = esp_timer_get_time() - *next;
+        int skipped = (int)(late / FRAME_US) + 1;
+        *overruns += skipped;
+        *next += (int64_t)skipped * FRAME_US;
+    } else {
+        wait_until(*next);
+    }
+}
+
 void app_main(void)
 {
-    ESP_LOGI(TAG, "sonic-gauge boot");
-    size_t pack_len = (size_t)(pixidx_bin_end - pixidx_bin_start);
-    if (!pix_load(pixidx_bin_start, pack_len)) {
-        ESP_LOGE(TAG, "pack reject %u", (unsigned)pack_len);
-        return;
-    }
-    ESP_LOGI(TAG, "pack frames %d", pix_count());
-    if (!scene_prepare()) {
-        return;
-    }
-    int tach_ok = face_prepare();
-    if (!tach_ok) {
-        ESP_LOGW(TAG, "tach overlay unavailable");
-    }
-    int radio_ok = radio_start();
-    if (!radio_ok) {
-        ESP_LOGE(TAG, "radio failed");
-    }
-
-    esp_lcd_panel_handle_t panel = 0;
     esp_lcd_panel_io_handle_t io = 0;
-    esp_err_t err = bsp_display_new(NULL, &panel, &io);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "draw failed init %s", esp_err_to_name(err));
-        panel = 0;
-    } else {
-        bsp_display_backlight_on();
-        ESP_LOGI(TAG, "panel up");
-    }
-
-    uint8_t *play = heap_caps_malloc((size_t)SCENE_W * SCENE_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    void *fb[2] = {0, 0};
+    esp_err_t err;
     int direct = 0;
-    if (panel && esp_lcd_dpi_panel_get_frame_buffer(panel, 2, &fb[0], &fb[1]) == ESP_OK) {
-        direct = 1;
-    } else {
-        fb[0] = heap_caps_aligned_alloc(64, (size_t)DST * DST * sizeof(uint16_t),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        fb[1] = heap_caps_aligned_alloc(64, (size_t)DST * DST * sizeof(uint16_t),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (play == 0 || fb[0] == 0 || fb[1] == 0) {
-        ESP_LOGE(TAG, "framebuffer alloc failed");
-        return;
-    }
-    ESP_LOGI(TAG, "present slot %d us anim %d us %s", FRAME_US, ANIM_US, direct ? "direct" : "copy");
-
-    int which = direct ? 1 : 0;
-    int primed = 0;
     int64_t next_present = 0;
     int64_t prev_us = 0;
     int64_t last_log = 0;
@@ -160,6 +236,232 @@ void app_main(void)
     int presents = 0;
     int overruns = 0;
     int64_t draw_max = 0;
+    uint16_t *scratch = 0;
+    int splash = 0;
+
+    ESP_LOGI(TAG, "sonic-gauge boot");
+
+    err = bsp_display_new(NULL, &s_panel, &io);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "draw failed init %s", esp_err_to_name(err));
+        s_panel = 0;
+    } else {
+        bsp_display_backlight_on();
+        ESP_LOGI(TAG, "panel up");
+    }
+    if (s_panel && esp_lcd_dpi_panel_get_frame_buffer(s_panel, 2, &s_fb[0], &s_fb[1]) == ESP_OK) {
+        direct = 1;
+    } else {
+        s_fb[0] = heap_caps_aligned_alloc(64, (size_t)DST * DST * sizeof(uint16_t),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_fb[1] = heap_caps_aligned_alloc(64, (size_t)DST * DST * sizeof(uint16_t),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    s_which = direct ? 1 : 0;
+    if (s_panel && s_fb[0] && s_fb[1] && splash_open(s_panel, s_fb[0], s_fb[1])) {
+        splash = 1;
+        s_which = 1;
+        splash_play();
+    }
+
+    {
+        size_t pack_len = (size_t)(pixidx_bin_end - pixidx_bin_start);
+        if (!pix_load(pixidx_bin_start, pack_len)) {
+            ESP_LOGE(TAG, "pack reject %u", (unsigned)pack_len);
+            return;
+        }
+        ESP_LOGI(TAG, "pack frames %d", pix_count());
+    }
+    if (!scene_prepare()) {
+        return;
+    }
+    s_tach_ok = face_prepare();
+    if (!s_tach_ok) {
+        ESP_LOGW(TAG, "tach overlay unavailable");
+    }
+    s_radio_ok = radio_start();
+    if (!s_radio_ok) {
+        ESP_LOGE(TAG, "radio failed");
+    }
+
+    s_play = heap_caps_malloc((size_t)SCENE_W * SCENE_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    scratch = heap_caps_aligned_alloc(64, (size_t)DST * DST * sizeof(uint16_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_play == 0 || s_fb[0] == 0 || s_fb[1] == 0) {
+        ESP_LOGE(TAG, "framebuffer alloc failed");
+        return;
+    }
+    ESP_LOGI(TAG, "present slot %d us anim %d us %s", FRAME_US, ANIM_US, direct ? "direct" : "copy");
+
+    if (!splash && s_panel && s_fb[0]) {
+        memset(s_fb[0], 0, (size_t)DST * DST * sizeof(uint16_t));
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DST, DST, s_fb[0]);
+    }
+    if (s_tach_ok && scratch) {
+        int stable = 0;
+        int frames = 0;
+        int64_t warm_max = 0;
+        face_set_catchup(1);
+        while (frames < 90) {
+            int rpm, tps, clt, fresh, seen;
+            float spd;
+            int64_t t0 = esp_timer_get_time();
+            float dt = FRAME_US / 1000000.0f;
+            uint32_t anim = (uint32_t)(t0 / ANIM_US);
+            sample_live(&rpm, &spd, &tps, &clt, &fresh, &seen);
+            render_gauge(scratch, rpm, spd, rpm, spd, tps, clt, anim, dt, fresh, seen);
+            frames++;
+            if (esp_timer_get_time() - t0 > warm_max) {
+                warm_max = esp_timer_get_time() - t0;
+            }
+            if (face_caught_up() && esp_timer_get_time() - t0 <= FRAME_US) {
+                stable++;
+            } else {
+                stable = 0;
+            }
+            if (face_caught_up() && frames >= 30 && stable >= 8) {
+                break;
+            }
+        }
+        ESP_LOGI(TAG, "warmup frames %d max %lld", frames, (long long)warm_max);
+        face_marks_begin();
+        face_set_catchup(INTRO_STEP);
+        face_set_readout(-1, -1, -1);
+        {
+            int guard = 0;
+            int rpm, tps, clt, fresh, seen;
+            float spd;
+            int64_t t0 = esp_timer_get_time();
+            sample_live(&rpm, &spd, &tps, &clt, &fresh, &seen);
+            render_gauge(scratch, 0, 0.0f, rpm, spd, tps, clt,
+                         (uint32_t)(t0 / ANIM_US), FRAME_US / 1000000.0f, fresh, seen);
+            while (!face_caught_up() && guard < 80) {
+                t0 = esp_timer_get_time();
+                sample_live(&rpm, &spd, &tps, &clt, &fresh, &seen);
+                render_gauge(scratch, 0, 0.0f, rpm, spd, tps, clt,
+                             (uint32_t)(t0 / ANIM_US), FRAME_US / 1000000.0f, fresh, seen);
+                guard++;
+            }
+        }
+        if (splash) {
+            splash_stop(scratch);
+        } else {
+            memset(scratch, 0, (size_t)DST * DST * sizeof(uint16_t));
+        }
+        next_present = esp_timer_get_time();
+        if (splash) {
+        for (int i = FADE_FRAMES - 1; i >= 0; i--) {
+            int64_t t0 = esp_timer_get_time();
+            unsigned mul = (unsigned)(i * 256 / FADE_FRAMES);
+            uint16_t *dest = s_fb[s_which];
+            splash_dim(dest, scratch, mul);
+            present_fb(dest);
+            pace(&next_present, t0, &draw_max, &presents, &overruns);
+        }
+        }
+        for (int i = 1; i <= FADE_FRAMES; i++) {
+            int rpm, tps, clt, fresh, seen;
+            float spd;
+            int64_t t0 = esp_timer_get_time();
+            float dt = prev_us ? (float)(t0 - prev_us) / 1000000.0f : (FRAME_US / 1000000.0f);
+            uint32_t anim = (uint32_t)(t0 / ANIM_US);
+            unsigned mul = (unsigned)(i * 256 / FADE_FRAMES);
+            uint16_t *dest = s_fb[s_which];
+            prev_us = t0;
+            sample_live(&rpm, &spd, &tps, &clt, &fresh, &seen);
+            render_gauge(scratch, 0, spd, rpm, spd, tps, clt, anim, dt, fresh, seen);
+            splash_dim(dest, scratch, mul);
+            present_fb(dest);
+            pace(&next_present, t0, &draw_max, &presents, &overruns);
+        }
+        {
+            int mode = 0;
+            int spin_f = 0;
+            int flash_f = 0;
+            int settle_f = 0;
+            int settle_rpm = 0;
+            int settle_spd = 0;
+            int tach = 0;
+            ESP_LOGI(TAG, "intro");
+            while (1) {
+                int rpm, tps, clt, fresh, seen;
+                float spd;
+                int done = 0;
+                int64_t t0 = esp_timer_get_time();
+                float dt = prev_us ? (float)(t0 - prev_us) / 1000000.0f : (FRAME_US / 1000000.0f);
+                uint32_t anim = (uint32_t)(t0 / ANIM_US);
+                uint16_t *dest = s_fb[s_which];
+                prev_us = t0;
+                sample_live(&rpm, &spd, &tps, &clt, &fresh, &seen);
+                if (mode == 0) {
+                    int h;
+                    int tens;
+                    int o;
+                    face_set_catchup(spin_f < 2 ? 1 : INTRO_STEP);
+                    h = reel_digit(spin_f, 22, 1);
+                    tens = reel_digit(spin_f, 30, 2);
+                    o = reel_digit(spin_f, 38, 3);
+                    face_set_readout(h, tens, o);
+                    tach = 8000;
+                    spin_f++;
+                    if (spin_f > SPIN_FRAMES) {
+                        mode = 1;
+                        flash_f = 0;
+                    }
+                } else if (mode == 1) {
+                    if ((flash_f & 1) == 0) {
+                        face_set_readout(7, 7, 7);
+                    } else {
+                        face_set_readout(-1, -1, -1);
+                    }
+                    tach = 8000;
+                    flash_f++;
+                    if (flash_f >= FLASH_FRAMES && face_caught_up()) {
+                        mode = 2;
+                        settle_f = 0;
+                        settle_rpm = rpm;
+                        settle_spd = (int)(spd + 0.5f);
+                        if (settle_spd < 0) {
+                            settle_spd = 0;
+                        }
+                        if (settle_spd > 777) {
+                            settle_spd = 777;
+                        }
+                    } else if (flash_f >= FLASH_FRAMES) {
+                        face_set_readout(7, 7, 7);
+                    }
+                } else {
+                    float u = smooth((float)(settle_f + 1) / (float)SETTLE_FRAMES);
+                    int show = settle_spd + (int)((777 - settle_spd) * (1.0f - u) + 0.5f);
+                    int want = settle_rpm + (int)((8000 - settle_rpm) * (1.0f - u) + 0.5f);
+                    face_set_readout(show / 100, (show / 10) % 10, show % 10);
+                    tach = want;
+                    settle_f++;
+                    if (settle_f >= SETTLE_FRAMES) {
+                        done = 1;
+                    }
+                }
+                render_gauge(dest, tach, spd, rpm, spd, tps, clt, anim, dt, fresh, seen);
+                present_fb(dest);
+                pace(&next_present, t0, &draw_max, &presents, &overruns);
+                if (done && face_caught_up()) {
+                    break;
+                }
+            }
+        }
+        face_marks_end();
+        face_set_readout(-2, -2, -2);
+        face_set_catchup(1);
+        presents = 0;
+        overruns = 0;
+        draw_max = 0;
+        last_log = 0;
+        prev_us = 0;
+        ESP_LOGI(TAG, "live");
+    } else if (splash) {
+        splash_stop(0);
+    }
+
     while (1) {
         int64_t t0 = esp_timer_get_time();
         if (next_present == 0) {
@@ -184,47 +486,10 @@ void app_main(void)
         int tps = fresh ? sample.tps : 0;
         int clt = fresh ? sample.clt : 0;
         uint32_t anim = (uint32_t)(t0 / ANIM_US);
-        if (panel && tach_ok && !primed) {
-            scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
-            if (!fresh && sample.seen) {
-                gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
-            }
-            face_zoom(play);
-            primed = 1;
-        }
-        if (panel && tach_ok && primed) {
-            /* The blend uses the zoom from last time. While it runs, draw
-               and zoom the scene for the next present. Sonic is one
-               present behind the tach; the sweep and digits are current. */
-            if (!face_blend_begin((uint16_t *)fb[which], rpm, spd)) {
-                scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
-                zoom_frame(play, fb[which]);
-            } else {
-                scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
-                if (!fresh && sample.seen) {
-                    gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
-                }
-                face_zoom(play);
-                face_blend_end((uint16_t *)fb[which], spd);
-            }
-            err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
-            } else {
-                which ^= 1;
-            }
-        } else if (panel) {
-            scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
-            if (!fresh && sample.seen) {
-                gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
-            }
-            zoom_frame(play, fb[which]);
-            err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
-            } else {
-                which ^= 1;
-            }
+        uint16_t *dest = s_fb[s_which];
+        render_gauge(dest, rpm, spd, rpm, spd, tps, clt, anim, dt, fresh, sample.seen);
+        if (s_panel) {
+            present_fb(dest);
         }
         int64_t draw_us = esp_timer_get_time() - t0;
         if (draw_us > draw_max) {
@@ -261,7 +526,7 @@ void app_main(void)
                      rpm, spd, tps, clt, sample.flags, sample.seq, (unsigned)sample.age_ms, pkts,
                      sample.bad_magic, sample.bad_len, sample.bad_crc,
                      (long long)draw_us, (long long)draw_max, (long long)face_last_us(),
-                     presents, overruns, radio_ok,
+                     presents, overruns, s_radio_ok,
                      (long long)zm, (long long)sw, (long long)pp, (long long)dg,
                      baked, iram ? "iram" : "psram", runs);
             if (sample.seen && sample.age_ms > 1000 && last_age <= 1000) {
