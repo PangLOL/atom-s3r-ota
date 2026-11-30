@@ -5,7 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "driver/ppa.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -70,6 +73,11 @@ static int s_tip_y;
 static float s_tip_fx;
 static float s_tip_fy;
 static int s_tip_on;
+static uint8_t *s_glyph[10];
+static int s_gl_x;
+static int s_gl_y;
+static int s_gl_w;
+static int s_gl_h;
 static uint8_t *s_sprite;
 static uint16_t *s_dig_out;
 static int s_sp_x;
@@ -77,7 +85,12 @@ static int s_sp_y;
 static int s_sp_w;
 static int s_sp_h;
 static int s_shown_kmh;
-static uint16_t *s_a;
+static uint16_t *s_zoom[2];
+static int s_zoom_show;
+static int s_zoom_next;
+static SemaphoreHandle_t s_ppa_sem;
+static int s_ppa_wait;
+static int64_t s_ppa_kick;
 static int64_t s_us_zoom;
 static int64_t s_us_sweep;
 static int64_t s_us_plate;
@@ -251,12 +264,25 @@ static int parse(const uint8_t *raw, unsigned long len)
 }
 
 static int bake_live(void);
+static void plot_into_glyph(int dig);
 static void build_sprite(void);
 static void build_caps(void);
+
+static bool IRAM_ATTR ppa_done_cb(ppa_client_handle_t client, ppa_event_data_t *data, void *user)
+{
+    BaseType_t woken = pdFALSE;
+    (void)client;
+    (void)data;
+    if (user) {
+        xSemaphoreGiveFromISR((SemaphoreHandle_t)user, &woken);
+    }
+    return woken == pdTRUE;
+}
 
 static int open_ppa(void)
 {
     ppa_client_config_t cfg;
+    ppa_event_callbacks_t cbs;
     memset(&cfg, 0, sizeof(cfg));
     cfg.oper_type = PPA_OPERATION_BLEND;
     cfg.max_pending_trans_num = 1;
@@ -264,6 +290,12 @@ static int open_ppa(void)
     if (ppa_register_client(&cfg, &s_blend) != ESP_OK) {
         s_blend = 0;
         return 0;
+    }
+    s_ppa_sem = xSemaphoreCreateBinary();
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_trans_done = ppa_done_cb;
+    if (ppa_client_register_event_callbacks(s_blend, &cbs) != ESP_OK) {
+        s_ppa_sem = 0;
     }
     return 1;
 }
@@ -285,8 +317,9 @@ int face_prepare(void)
     s_raw = heap_caps_malloc(raw_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_under = psram(ARGB_BYTES);
     s_over = psram(ARGB_BYTES);
-    s_a = psram(RGB_BYTES);
-    if (s_raw == 0 || s_under == 0 || s_over == 0 || s_a == 0) {
+    s_zoom[0] = psram(RGB_BYTES);
+    s_zoom[1] = psram(RGB_BYTES);
+    if (s_raw == 0 || s_under == 0 || s_over == 0 || s_zoom[0] == 0 || s_zoom[1] == 0) {
         ESP_LOGE(TAG, "tach alloc failed");
         return 0;
     }
@@ -358,7 +391,7 @@ static int ppa_blend_rect(const void *bg, uint32_t bg_w, uint32_t bg_h,
                           uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh,
                           const void *fg, uint32_t fg_w, uint32_t fg_h,
                           void *out, uint32_t out_w, uint32_t out_h, uint32_t out_bytes,
-                          uint32_t ox, uint32_t oy)
+                          uint32_t ox, uint32_t oy, int async_kick)
 {
     ppa_blend_oper_config_t cfg;
     esp_err_t err;
@@ -390,8 +423,15 @@ static int ppa_blend_rect(const void *bg, uint32_t bg_w, uint32_t bg_h,
     cfg.bg_alpha_update_mode = PPA_ALPHA_FIX_VALUE;
     cfg.bg_alpha_fix_val = 255;
     cfg.fg_alpha_update_mode = PPA_ALPHA_NO_CHANGE;
-    cfg.mode = PPA_TRANS_MODE_BLOCKING;
+    cfg.mode = (async_kick && s_ppa_sem) ? PPA_TRANS_MODE_NON_BLOCKING : PPA_TRANS_MODE_BLOCKING;
+    cfg.user_data = s_ppa_sem;
+    if (cfg.mode == PPA_TRANS_MODE_NON_BLOCKING) {
+        xSemaphoreTake(s_ppa_sem, 0);
+    }
     err = ppa_do_blend(s_blend, &cfg);
+    if (err == ESP_OK && cfg.mode == PPA_TRANS_MODE_NON_BLOCKING) {
+        s_ppa_wait = 1;
+    }
     if (err != ESP_OK) {
         if (!s_blend_warned) {
             ESP_LOGE(TAG, "ppa blend %s", esp_err_to_name(err));
@@ -400,13 +440,6 @@ static int ppa_blend_rect(const void *bg, uint32_t bg_w, uint32_t bg_h,
         return 0;
     }
     return 1;
-}
-
-static int ppa_blend(const uint16_t *bg, const uint8_t *fg, uint16_t *out)
-{
-    return ppa_blend_rect(bg, FACE_W, FACE_W, 0, 0, FACE_W, FACE_W,
-                          fg, FACE_W, FACE_W,
-                          out, FACE_W, FACE_W, (uint32_t)RGB_BYTES, 0, 0);
 }
 
 static uint32_t over_bgra(uint32_t dst, uint32_t src)
@@ -578,8 +611,58 @@ static void build_sprite(void)
     if (s_sprite == 0 || s_dig_out == 0) {
         s_sp_w = 0;
         s_sp_h = 0;
+        s_shown_kmh = -1;
+        return;
+    }
+    s_gl_x = FACE_W;
+    s_gl_y = FACE_W;
+    s_gl_w = 0;
+    s_gl_h = 0;
+    {
+        int gx0 = FACE_W;
+        int gy0 = FACE_W;
+        int gx1 = 0;
+        int gy1 = 0;
+        for (d = 0; d < 10; d++) {
+            bounds_list(s_digits[d], s_digit_n[d], 0, &gx0, &gy0, &gx1, &gy1);
+        }
+        if (gx1 >= gx0 && gy1 >= gy0) {
+            size_t gbytes;
+            s_gl_x = gx0;
+            s_gl_y = gy0;
+            s_gl_w = gx1 - gx0 + 1;
+            s_gl_h = gy1 - gy0 + 1;
+            gbytes = (size_t)s_gl_w * (size_t)s_gl_h * 4u;
+            for (d = 0; d < 10; d++) {
+                s_glyph[d] = psram(gbytes);
+                if (s_glyph[d] == 0) {
+                    continue;
+                }
+                memset(s_glyph[d], 0, gbytes);
+                plot_into_glyph(d);
+            }
+        }
     }
     s_shown_kmh = -1;
+}
+
+static void plot_into_glyph(int dig)
+{
+    const uint8_t *pix = s_digits[dig];
+    unsigned n = s_digit_n[dig];
+    unsigned i;
+    for (i = 0; i < n; i++) {
+        int x = (int)rd16(pix) - s_gl_x;
+        int y = (int)rd16(pix + 2) - s_gl_y;
+        uint32_t src;
+        uint32_t *dst;
+        if ((unsigned)x < (unsigned)s_gl_w && (unsigned)y < (unsigned)s_gl_h) {
+            dst = (uint32_t *)(s_glyph[dig] + ((size_t)y * (size_t)s_gl_w + (size_t)x) * 4u);
+            src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
+            *dst = over_bgra(*dst, src);
+        }
+        pix += 8;
+    }
 }
 
 static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
@@ -599,15 +682,50 @@ static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
     }
 }
 
+static void blit_glyph(int place, int dig)
+{
+    int ox;
+    int y;
+    if (s_glyph[dig] == 0) {
+        return;
+    }
+        ox = s_gl_x + place * 65 - s_sp_x;
+    for (y = 0; y < s_gl_h; y++) {
+        int x;
+        int x0 = 0;
+        const uint32_t *src = (const uint32_t *)(s_glyph[dig] + (size_t)y * (size_t)s_gl_w * 4u);
+        int dy = s_gl_y + y - s_sp_y;
+        uint32_t *dst;
+        if ((unsigned)dy >= (unsigned)s_sp_h) {
+            continue;
+        }
+        if (ox < 0) {
+            x0 = -ox;
+        }
+        if (x0 >= s_gl_w) {
+            continue;
+        }
+        dst = (uint32_t *)(s_sprite + ((size_t)dy * (size_t)s_sp_w + (size_t)(ox + x0)) * 4u);
+        for (x = x0; x < s_gl_w; x++) {
+            uint32_t s = src[x];
+            int dx = ox + x;
+            if (s == 0 || (unsigned)dx >= (unsigned)s_sp_w) {
+                continue;
+            }
+            dst[x - x0] = (dst[x - x0] == 0) ? s : over_bgra(dst[x - x0], s);
+        }
+    }
+}
+
 static void rebuild_sprite(int kmh)
 {
     if (s_sprite == 0) {
         return;
     }
     memset(s_sprite, 0, (size_t)s_sp_w * (size_t)s_sp_h * 4u);
-    plot_sprite(s_digits[kmh / 100], s_digit_n[kmh / 100], 0);
-    plot_sprite(s_digits[(kmh / 10) % 10], s_digit_n[(kmh / 10) % 10], 65);
-    plot_sprite(s_digits[kmh % 10], s_digit_n[kmh % 10], 130);
+    blit_glyph(0, kmh / 100);
+    blit_glyph(1, (kmh / 10) % 10);
+    blit_glyph(2, kmh % 10);
     plot_sprite(s_kmh, s_kmh_n, 0);
     s_shown_kmh = kmh;
 }
@@ -843,7 +961,7 @@ static void paint_digits(uint16_t *fb, int kmh)
                         (uint32_t)s_sp_w, (uint32_t)s_sp_h,
                         s_sprite, (uint32_t)s_sp_w, (uint32_t)s_sp_h,
                         s_dig_out, (uint32_t)s_sp_w, (uint32_t)s_sp_h, scratch_bytes,
-                        0, 0)) {
+                        0, 0, 0)) {
         blit_sprite(fb);
         return;
     }
@@ -889,32 +1007,73 @@ void face_split(int64_t *zoom, int64_t *sweep, int64_t *plate, int64_t *digits)
     }
 }
 
-int face_compose(const uint8_t *play, uint16_t *fb, int rpm, float spd_kmh)
+static void ppa_wait(void)
+{
+    if (!s_ppa_wait) {
+        return;
+    }
+    if (s_ppa_sem) {
+        xSemaphoreTake(s_ppa_sem, pdMS_TO_TICKS(200));
+    }
+    s_ppa_wait = 0;
+}
+
+void face_zoom(const uint8_t *play)
 {
     int64_t t0;
-    int64_t t1;
+    if (!s_ready || play == 0 || s_zoom[0] == 0) {
+        return;
+    }
+    t0 = esp_timer_get_time();
+    zoom_nearest(play, s_zoom[s_zoom_next]);
+    s_zoom_show = s_zoom_next;
+    s_zoom_next ^= 1;
+    s_us_zoom = esp_timer_get_time() - t0;
+}
+
+int face_blend_begin(uint16_t *fb, int rpm)
+{
+    int64_t t0;
     uint8_t *live;
-    int kmh;
-    if (!s_ready || play == 0 || fb == 0 || s_live_w == 0) {
-        s_last_us = 0;
+    if (!s_ready || fb == 0 || s_live_w == 0 || s_zoom[0] == 0) {
         return 0;
     }
     t0 = esp_timer_get_time();
-    zoom_nearest(play, s_a);
-    t1 = esp_timer_get_time();
-    s_us_zoom = t1 - t0;
     sync_live(rpm);
-    s_us_sweep = esp_timer_get_time() - t1;
-    t1 = esp_timer_get_time();
+    s_us_sweep = esp_timer_get_time() - t0;
     live = (rpm >= REDLINE_RPM) ? s_live_r : s_live_w;
-    if (!ppa_blend(s_a, live, fb)) {
-        cpu_plate(s_a, live, fb);
+    s_ppa_kick = esp_timer_get_time();
+    if (!ppa_blend_rect(s_zoom[s_zoom_show], FACE_W, FACE_W, 0, 0, FACE_W, FACE_W,
+                        live, FACE_W, FACE_W,
+                        fb, FACE_W, FACE_W, (uint32_t)RGB_BYTES, 0, 0,
+                        s_ppa_sem != 0)) {
+        cpu_plate(s_zoom[s_zoom_show], live, fb);
+        s_us_plate = esp_timer_get_time() - s_ppa_kick;
+        return 1;
     }
+    return 1;
+}
+
+void face_blend_end(uint16_t *fb, float spd_kmh)
+{
+    int64_t t0;
+    int64_t t1;
+    int64_t rebuild;
+    int kmh;
+    if (!s_ready || fb == 0) {
+        return;
+    }
+    t0 = esp_timer_get_time();
+    kmh = face_kmh(spd_kmh);
+    if (s_shown_kmh != kmh) {
+        rebuild_sprite(kmh);
+    }
+    rebuild = esp_timer_get_time() - t0;
+    t1 = esp_timer_get_time();
+    ppa_wait();
     s_us_plate = esp_timer_get_time() - t1;
     t1 = esp_timer_get_time();
-    kmh = face_kmh(spd_kmh);
     paint_digits(fb, kmh);
-    s_us_digit = esp_timer_get_time() - t1;
-    s_last_us = esp_timer_get_time() - t0;
-    return 1;
+    s_us_digit = rebuild + (esp_timer_get_time() - t1);
+    s_last_us = s_us_sweep + s_us_zoom + s_us_plate + s_us_digit;
 }

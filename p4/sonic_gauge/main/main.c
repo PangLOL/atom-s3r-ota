@@ -113,7 +113,8 @@ void app_main(void)
     if (!scene_prepare()) {
         return;
     }
-    if (!face_prepare()) {
+    int tach_ok = face_prepare();
+    if (!tach_ok) {
         ESP_LOGW(TAG, "tach overlay unavailable");
     }
     int radio_ok = radio_start();
@@ -150,6 +151,7 @@ void app_main(void)
     ESP_LOGI(TAG, "present slot %d us anim %d us %s", FRAME_US, ANIM_US, direct ? "direct" : "copy");
 
     int which = direct ? 1 : 0;
+    int primed = 0;
     int64_t next_present = 0;
     int64_t prev_us = 0;
     int64_t last_log = 0;
@@ -182,14 +184,41 @@ void app_main(void)
         int tps = fresh ? sample.tps : 0;
         int clt = fresh ? sample.clt : 0;
         uint32_t anim = (uint32_t)(t0 / ANIM_US);
-        scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
-        if (!fresh && sample.seen) {
-            gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
-        }
-        if (panel) {
-            if (!face_compose(play, (uint16_t *)fb[which], rpm, spd)) {
-                zoom_frame(play, fb[which]);
+        if (panel && tach_ok && !primed) {
+            scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
+            if (!fresh && sample.seen) {
+                gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
             }
+            face_zoom(play);
+            primed = 1;
+        }
+        if (panel && tach_ok && primed) {
+            /* The blend uses the zoom from last time. While it runs, draw
+               and zoom the scene for the next present. Sonic is one
+               present behind the tach; the sweep and digits are current. */
+            if (!face_blend_begin((uint16_t *)fb[which], rpm)) {
+                scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
+                zoom_frame(play, fb[which]);
+            } else {
+                scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
+                if (!fresh && sample.seen) {
+                    gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
+                }
+                face_zoom(play);
+                face_blend_end((uint16_t *)fb[which], spd);
+            }
+            err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
+            } else {
+                which ^= 1;
+            }
+        } else if (panel) {
+            scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
+            if (!fresh && sample.seen) {
+                gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
+            }
+            zoom_frame(play, fb[which]);
             err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
