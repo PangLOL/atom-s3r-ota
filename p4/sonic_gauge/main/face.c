@@ -24,6 +24,9 @@ extern const uint8_t face_bin_end[] asm("_binary_face_bin_end");
 #define FACE_W 720
 #define BUCKETS 271
 #define REDLINE_RPM 6920
+/* Bucket of REDLINE_RPM: (int)(6920 * 33.75/1000 + 0.728) == 234.
+   Steady rpm still uses the rpm test, so 6912..6919 stays white. */
+#define REDLINE_BKT 234
 #define START_DEG 225.728f
 #define CAP_R 40
 
@@ -132,8 +135,8 @@ static uint32_t *s_bsave_r;
 static int s_cap_bucket = -1;
 static int s_cap_baked;
 static int s_heavy_sw;
-static int s_defer_n;
 static int s_digits_synced;
+static int s_plate_red;
 static int s_w_cap = -1;
 static int s_r_cap = -1;
 static uint16_t *s_out_fb;
@@ -295,6 +298,7 @@ static int parse(const uint8_t *raw, unsigned long len)
 
 static int bake_live(void);
 static void build_sprite(void);
+static void rebuild_sprite(int kmh);
 static uint32_t over_bgra(uint32_t dst, uint32_t src);
 static void bake_cap_buckets(void);
 static void build_caps(void);
@@ -839,6 +843,8 @@ static void build_sprite(void)
     if (!bake_runs(s_kmh, s_kmh_n, &s_krun, &s_kcol, &s_krun_n)) {
         s_runs_ready = 0;
     }
+    /* Draw 000 now so the first sweep frame is not also a digit rebuild. */
+    rebuild_sprite(0);
 }
 
 static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
@@ -930,21 +936,18 @@ static void rebuild_sprite(int kmh)
     s_shown_kmh = kmh;
 }
 
-/* A degree step already fills the spare under 33 ms. Hold a new speed
-   number for a frame or two so the two updates do not share a present. */
+/* A degree step already fills the spare under 33 ms. Keep the old speed
+   number until a present that does not move the needle. */
 static void digits_sync(int kmh)
 {
     s_digits_synced = 1;
     if (s_shown_kmh == kmh) {
-        s_defer_n = 0;
         return;
     }
-    if (s_shown_kmh >= 0 && s_heavy_sw && s_defer_n < 2) {
-        s_defer_n++;
+    if (s_shown_kmh >= 0 && s_heavy_sw) {
         return;
     }
     rebuild_sprite(kmh);
-    s_defer_n = 0;
 }
 
 static void apply_span(uint8_t *live, const uint8_t *pix, const uint32_t *on, const uint32_t *off,
@@ -1069,6 +1072,19 @@ static void mark_sw(int bkt0, int w0, int r0, int tip0, int x0, int y0)
                   || s_tip_x != x0 || s_tip_y != y0);
 }
 
+/* One degree toward want. A radio jump catches up over later presents
+   instead of stamping every missed degree on this one. */
+static int approach_bkt(int have, int want)
+{
+    if (want > have) {
+        return have + 1;
+    }
+    if (want < have) {
+        return have - 1;
+    }
+    return have;
+}
+
 static void sync_live(int rpm)
 {
     float end_tr = 0.f;
@@ -1076,9 +1092,11 @@ static void sync_live(int rpm)
     float fx = 0.f;
     float fy = 0.f;
     int to;
+    int step;
     int tx = s_tip_x;
     int ty = s_tip_y;
     int move_cap;
+    int show_red;
     int bkt0 = s_bkt;
     int w0 = s_w_cap;
     int r0 = s_r_cap;
@@ -1097,11 +1115,19 @@ static void sync_live(int rpm)
             to = (int)BUCKETS - 1;
         }
     }
+    step = approach_bkt(s_bkt, to);
+    /* Caught up: same plate choice as before. While chasing, follow the
+       degree that is actually on the plates. */
+    if (step == to) {
+        show_red = rpm >= REDLINE_RPM;
+    } else {
+        show_red = step >= REDLINE_BKT;
+    }
+    s_plate_red = show_red;
     if (s_cap_baked) {
-        int show_red = rpm >= REDLINE_RPM;
         /* The tube already steps once per degree. The round cap stays on
            that step, and only the plate about to be shown is restamped. */
-        if (s_cap_bucket != to) {
+        if (s_cap_bucket != step) {
             if (s_w_cap >= 0) {
                 restore_baked_cap(s_w_cap, 0);
                 s_w_cap = -1;
@@ -1111,50 +1137,51 @@ static void sync_live(int rpm)
                 s_r_cap = -1;
             }
         }
-        if (to != s_bkt) {
-            if (to > s_bkt) {
-                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[to + 1], 1);
-                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[to + 1], 1);
+        if (step != s_bkt) {
+            if (step > s_bkt) {
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[step + 1], 1);
+                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[step + 1], 1);
             } else {
-                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[to + 1], s_woff[s_bkt + 1], 0);
-                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[to + 1], s_roff[s_bkt + 1], 0);
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[step + 1], s_woff[s_bkt + 1], 0);
+                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[step + 1], s_roff[s_bkt + 1], 0);
             }
-            s_bkt = to;
+            s_bkt = step;
         }
-        if (to >= 0 && show_red && s_r_cap != to) {
-            stamp_baked_cap(to, 1);
-            s_r_cap = to;
-        } else if (to >= 0 && !show_red && s_w_cap != to) {
-            stamp_baked_cap(to, 0);
-            s_w_cap = to;
+        if (step >= 0 && show_red && s_r_cap != step) {
+            stamp_baked_cap(step, 1);
+            s_r_cap = step;
+        } else if (step >= 0 && !show_red && s_w_cap != step) {
+            stamp_baked_cap(step, 0);
+            s_w_cap = step;
         }
-        s_cap_bucket = to;
+        s_cap_bucket = step;
         mark_sw(bkt0, w0, r0, tip0, x0, y0);
         return;
     }
-    if (to >= 0) {
-        ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
+    if (step >= 0) {
+        float shown = (step == to) ? end_tr : ((float)step + 0.5f);
+        ang = (START_DEG - shown) * (3.14159265f / 180.f);
         fx = sinf(ang);
         fy = cosf(ang);
         tx = (int)(360.f + 299.f * cosf(ang) + 0.5f);
         ty = (int)(360.f - 299.f * sinf(ang) + 0.5f);
     }
-    move_cap = (to < 0) || !s_tip_on || tx != s_tip_x || ty != s_tip_y;
+    move_cap = (step < 0) || !s_tip_on || tx != s_tip_x || ty != s_tip_y;
     if (s_tip_on && move_cap) {
         restore_cap_at(s_tip_x, s_tip_y, s_tip_fx, s_tip_fy);
         s_tip_on = 0;
     }
-    if (to != s_bkt) {
-        if (to > s_bkt) {
-            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[to + 1], 1);
-            apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[to + 1], 1);
+    if (step != s_bkt) {
+        if (step > s_bkt) {
+            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[step + 1], 1);
+            apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[step + 1], 1);
         } else {
-            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[to + 1], s_woff[s_bkt + 1], 0);
-            apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[to + 1], s_roff[s_bkt + 1], 0);
+            apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[step + 1], s_woff[s_bkt + 1], 0);
+            apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[step + 1], s_roff[s_bkt + 1], 0);
         }
-        s_bkt = to;
+        s_bkt = step;
     }
-    if (to >= 0 && s_cap_n != 0 && !s_tip_on) {
+    if (step >= 0 && s_cap_n != 0 && !s_tip_on) {
         stamp_cap_at(tx, ty, fx, fy);
         s_tip_x = tx;
         s_tip_y = ty;
@@ -1468,7 +1495,7 @@ int face_blend_begin(uint16_t *fb, int rpm, float spd_kmh)
     s_digit_phase = 0;
     s_us_plate = 0;
     s_us_digit = 0;
-    live = (rpm >= REDLINE_RPM) ? s_live_r : s_live_w;
+    live = s_plate_red ? s_live_r : s_live_w;
     s_ppa_kick = esp_timer_get_time();
     if (!ppa_blend_rect(s_zoom[s_zoom_show], FACE_W, FACE_W, 0, 0, FACE_W, FACE_W,
                         live, FACE_W, FACE_W,
