@@ -2,16 +2,13 @@
 
 #include <stdint.h>
 
-/* Build the prerendered tach. 0 on failure; the scene still runs. */
+/* Inflate the saber tach. 0 on failure; the scene still runs. */
 int face_prepare(void);
 
-/* Darken the 144x144 scene by the round vignette before it is zoomed.
-   The feather is one alpha per source pixel, so it stays on the 5x grid. */
-void face_shade(uint16_t *src, int w, int h);
+/* Nearest-neighbor 5x zoom, then the tach. The static plates go through
+   the PPA blend engine. The sweep and the speed digits stay on the CPU.
+   Returns 0 when the tach is not loaded; the caller zooms the scene. */
+int face_compose(const uint8_t *play, uint16_t *fb, int rpm, float spd_kmh);
 
-/* Horseshoe, ticks, numerals, KM/H, the RPM sweep, and the km/h digits
-   over a 720x720 RGB565 frame. The vignette is already in src. */
-void face_draw(uint16_t *fb, int rpm, float spd_kmh);
-
-/* Microseconds spent in the last face_shade plus face_draw. */
+/* Microseconds spent in the last face_compose (zoom, plates, sweep, digits). */
 int64_t face_last_us(void);

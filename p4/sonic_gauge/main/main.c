@@ -3,13 +3,14 @@
  *
  * pixidx.bin is the Atom pack, unchanged. The scene is 144x144 source
  * pixels and each one is copied into a 5x5 square, so the picture fills
- * the 720 panel with no repeated-edge rim. Presented on a 16667 us slot.
- * Sprite frames stay on the 15 fps clock. Boost sequences the packed
- * aura, shockwave, barrier, and sparks, and every one of those layers
- * is a saturating add. Index 0 stays empty. A prerendered 720 tach
- * (vignette, horseshoe, ticks, numerals) is composited after the zoom.
- * Only the sweep and the km/h digits are redrawn every present.
- * Samples are the 16-byte gauge-link packet.
+ * the 720 panel with no repeated-edge rim. Presented on a 33333 us slot
+ * so the target is a locked 30 fps. Sprite frames stay on the 15 fps
+ * clock. Boost sequences the packed aura, shockwave, barrier, and sparks,
+ * and every one of those layers is a saturating add. Index 0 stays empty.
+ * The tach is the saber-glow dial. The scene is still nearest-neighbor
+ * zoomed: the PPA scaler is bilinear and would blur these pixels. The
+ * PPA blends the static plates. The sweep and the speed digits stay on
+ * the CPU. Samples are the 16-byte gauge-link packet.
  */
 
 #include <string.h>
@@ -39,7 +40,7 @@ static float s_hold_spd;
 #define DST 720
 #define SCALE 5
 #define ORIGIN ((DST - SCENE_W * SCALE) / 2)
-#define FRAME_US 16667
+#define FRAME_US 33333
 #define ANIM_US 66667
 
 extern const uint8_t pixidx_bin_start[] asm("_binary_pixidx_bin_start");
@@ -185,11 +186,10 @@ void app_main(void)
         if (!fresh && sample.seen) {
             gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
         }
-        /* Vignette on the 144 grid, then the sharp tach after the zoom. */
-        face_shade((uint16_t *)play, SCENE_W, SCENE_H);
         if (panel) {
-            zoom_frame(play, fb[which]);
-            face_draw((uint16_t *)fb[which], rpm, spd);
+            if (!face_compose(play, (uint16_t *)fb[which], rpm, spd)) {
+                zoom_frame(play, fb[which]);
+            }
             err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
