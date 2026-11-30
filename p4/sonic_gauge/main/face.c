@@ -73,11 +73,6 @@ static int s_tip_y;
 static float s_tip_fx;
 static float s_tip_fy;
 static int s_tip_on;
-static uint8_t *s_glyph[10];
-static int s_gl_x;
-static int s_gl_y;
-static int s_gl_w;
-static int s_gl_h;
 static uint8_t *s_sprite;
 static uint16_t *s_dig_out;
 static int s_sp_x;
@@ -85,6 +80,8 @@ static int s_sp_y;
 static int s_sp_w;
 static int s_sp_h;
 static int s_shown_kmh;
+static int s_sprite_internal;
+static int s_place_d[3];
 static uint16_t *s_zoom[2];
 static int s_zoom_show;
 static int s_zoom_next;
@@ -110,6 +107,21 @@ static uint8_t *s_cap_r;
 static uint32_t *s_cap_save_w;
 static uint32_t *s_cap_save_r;
 static unsigned s_cap_n;
+static uint16_t *s_bx;
+static uint16_t *s_by;
+static uint32_t *s_bcw;
+static uint32_t *s_bcr;
+static unsigned s_boff[BUCKETS + 1];
+static uint32_t *s_bsave_w;
+static uint32_t *s_bsave_r;
+static int s_cap_bucket = -1;
+static int s_cap_baked;
+static int s_w_cap = -1;
+static int s_r_cap = -1;
+static uint16_t *s_out_fb;
+static int s_out_kmh;
+static int s_digit_phase;
+static int64_t s_zoom_pause;
 static ppa_client_handle_t s_blend;
 static int s_ready;
 static int s_blend_warned;
@@ -264,8 +276,8 @@ static int parse(const uint8_t *raw, unsigned long len)
 }
 
 static int bake_live(void);
-static void plot_into_glyph(int dig);
 static void build_sprite(void);
+static void bake_cap_buckets(void);
 static void build_caps(void);
 
 static bool IRAM_ATTR ppa_done_cb(ppa_client_handle_t client, ppa_event_data_t *data, void *user)
@@ -338,15 +350,20 @@ int face_prepare(void)
     build_sprite();
     open_ppa();
     s_ready = 1;
-    ESP_LOGI(TAG, "saber white %u red %u cap %u sprite %dx%d ppa %s",
-             s_white_n, s_red_n, s_cap_n, s_sp_w, s_sp_h, s_blend ? "yes" : "no");
+    ESP_LOGI(TAG, "saber white %u red %u baked %u sprite %dx%d %s ppa %s",
+             s_white_n, s_red_n, s_cap_baked ? s_boff[BUCKETS] : 0,
+             s_sp_w, s_sp_h, s_sprite_internal ? "iram" : "psram",
+             s_blend ? "yes" : "no");
     return 1;
 }
+
+static void start_digits(void);
 
 static void zoom_nearest(const uint8_t *src, uint16_t *dst)
 {
     static uint16_t line[FACE_W];
     int sy;
+    s_zoom_pause = 0;
     for (sy = 0; sy < SCENE_H; sy++) {
         const uint8_t *row = src + (size_t)sy * SCENE_W * 2u;
         uint16_t *p = line;
@@ -363,6 +380,15 @@ static void zoom_nearest(const uint8_t *src, uint16_t *dst)
         }
         for (k = 0; k < 5; k++) {
             memcpy(dst + ((size_t)sy * 5u + (size_t)k) * FACE_W, line, RGB_BYTES / FACE_W);
+        }
+        /* Plate DMA is done before the zoom is. Blend the digits in the
+           rest of the copy so that work does not sit on the end of the frame. */
+        if (s_digit_phase == 1 && s_ppa_sem && xSemaphoreTake(s_ppa_sem, 0) == pdTRUE) {
+            int64_t hook = esp_timer_get_time();
+            s_ppa_wait = 0;
+            s_digit_phase = 0;
+            start_digits();
+            s_zoom_pause += esp_timer_get_time() - hook;
         }
     }
 }
@@ -606,7 +632,12 @@ static void build_sprite(void)
     s_sp_x = x0;
     s_sp_y = y0;
     bytes = (size_t)s_sp_w * (size_t)s_sp_h;
-    s_sprite = psram(bytes * 4u);
+    s_sprite = heap_caps_aligned_alloc(64, (bytes * 4u + 63u) & ~(size_t)63u,
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_sprite_internal = s_sprite != 0;
+    if (s_sprite == 0) {
+        s_sprite = psram(bytes * 4u);
+    }
     s_dig_out = psram((bytes * 2u + 63u) & ~(size_t)63u);
     if (s_sprite == 0 || s_dig_out == 0) {
         s_sp_w = 0;
@@ -614,55 +645,10 @@ static void build_sprite(void)
         s_shown_kmh = -1;
         return;
     }
-    s_gl_x = FACE_W;
-    s_gl_y = FACE_W;
-    s_gl_w = 0;
-    s_gl_h = 0;
-    {
-        int gx0 = FACE_W;
-        int gy0 = FACE_W;
-        int gx1 = 0;
-        int gy1 = 0;
-        for (d = 0; d < 10; d++) {
-            bounds_list(s_digits[d], s_digit_n[d], 0, &gx0, &gy0, &gx1, &gy1);
-        }
-        if (gx1 >= gx0 && gy1 >= gy0) {
-            size_t gbytes;
-            s_gl_x = gx0;
-            s_gl_y = gy0;
-            s_gl_w = gx1 - gx0 + 1;
-            s_gl_h = gy1 - gy0 + 1;
-            gbytes = (size_t)s_gl_w * (size_t)s_gl_h * 4u;
-            for (d = 0; d < 10; d++) {
-                s_glyph[d] = psram(gbytes);
-                if (s_glyph[d] == 0) {
-                    continue;
-                }
-                memset(s_glyph[d], 0, gbytes);
-                plot_into_glyph(d);
-            }
-        }
-    }
+    s_place_d[0] = -1;
+    s_place_d[1] = -1;
+    s_place_d[2] = -1;
     s_shown_kmh = -1;
-}
-
-static void plot_into_glyph(int dig)
-{
-    const uint8_t *pix = s_digits[dig];
-    unsigned n = s_digit_n[dig];
-    unsigned i;
-    for (i = 0; i < n; i++) {
-        int x = (int)rd16(pix) - s_gl_x;
-        int y = (int)rd16(pix + 2) - s_gl_y;
-        uint32_t src;
-        uint32_t *dst;
-        if ((unsigned)x < (unsigned)s_gl_w && (unsigned)y < (unsigned)s_gl_h) {
-            dst = (uint32_t *)(s_glyph[dig] + ((size_t)y * (size_t)s_gl_w + (size_t)x) * 4u);
-            src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
-            *dst = over_bgra(*dst, src);
-        }
-        pix += 8;
-    }
 }
 
 static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
@@ -676,56 +662,71 @@ static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
         if ((unsigned)x < (unsigned)s_sp_w && (unsigned)y < (unsigned)s_sp_h) {
             dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
             src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
-            *dst = over_bgra(*dst, src);
+            if (*dst == 0u || (src >> 24) == 255u) {
+                *dst = src;
+            } else {
+                *dst = over_bgra(*dst, src);
+            }
         }
         pix += 8;
     }
 }
 
-static void blit_glyph(int place, int dig)
+static void write_digit(int place, int dig, int clear)
 {
-    int ox;
-    int y;
-    if (s_glyph[dig] == 0) {
+    const uint8_t *pix;
+    unsigned n;
+    unsigned i;
+    if ((unsigned)dig > 9u || s_sprite == 0) {
         return;
     }
-        ox = s_gl_x + place * 65 - s_sp_x;
-    for (y = 0; y < s_gl_h; y++) {
-        int x;
-        int x0 = 0;
-        const uint32_t *src = (const uint32_t *)(s_glyph[dig] + (size_t)y * (size_t)s_gl_w * 4u);
-        int dy = s_gl_y + y - s_sp_y;
+    pix = s_digits[dig];
+    n = s_digit_n[dig];
+    for (i = 0; i < n; i++) {
+        int x = (int)rd16(pix) + place * 65 - s_sp_x;
+        int y = (int)rd16(pix + 2) - s_sp_y;
         uint32_t *dst;
-        if ((unsigned)dy >= (unsigned)s_sp_h) {
+        uint32_t src;
+        if ((unsigned)x >= (unsigned)s_sp_w || (unsigned)y >= (unsigned)s_sp_h) {
+            pix += 8;
             continue;
         }
-        if (ox < 0) {
-            x0 = -ox;
-        }
-        if (x0 >= s_gl_w) {
-            continue;
-        }
-        dst = (uint32_t *)(s_sprite + ((size_t)dy * (size_t)s_sp_w + (size_t)(ox + x0)) * 4u);
-        for (x = x0; x < s_gl_w; x++) {
-            uint32_t s = src[x];
-            int dx = ox + x;
-            if (s == 0 || (unsigned)dx >= (unsigned)s_sp_w) {
-                continue;
+        dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
+        if (clear) {
+            *dst = 0;
+        } else {
+            src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
+            if (*dst == 0u || (src >> 24) == 255u) {
+                *dst = src;
+            } else {
+                *dst = over_bgra(*dst, src);
             }
-            dst[x - x0] = (dst[x - x0] == 0) ? s : over_bgra(dst[x - x0], s);
         }
+        pix += 8;
     }
 }
 
 static void rebuild_sprite(int kmh)
 {
+    int next[3];
+    int i;
     if (s_sprite == 0) {
         return;
     }
+    next[0] = kmh / 100;
+    next[1] = (kmh / 10) % 10;
+    next[2] = kmh % 10;
+    if (s_place_d[0] == next[0] && s_place_d[1] == next[1] && s_place_d[2] == next[2]) {
+        s_shown_kmh = kmh;
+        return;
+    }
+    /* Digits overlap each other and KM/H, so clear the whole readout and
+       draw it once. The sprite lives in internal RAM when it fits. */
     memset(s_sprite, 0, (size_t)s_sp_w * (size_t)s_sp_h * 4u);
-    blit_glyph(0, kmh / 100);
-    blit_glyph(1, (kmh / 10) % 10);
-    blit_glyph(2, kmh % 10);
+    for (i = 0; i < 3; i++) {
+        write_digit(i, next[i], 0);
+        s_place_d[i] = next[i];
+    }
     plot_sprite(s_kmh, s_kmh_n, 0);
     s_shown_kmh = kmh;
 }
@@ -802,6 +803,50 @@ static void stamp_cap_at(int cx, int cy, float fx, float fy)
     }
 }
 
+static void restore_baked_cap(int bucket, int red)
+{
+    unsigned i;
+    unsigned begin;
+    unsigned end;
+    uint8_t *live;
+    uint32_t *save;
+    if (bucket < 0 || s_bsave_w == 0) {
+        return;
+    }
+    live = red ? s_live_r : s_live_w;
+    save = red ? s_bsave_r : s_bsave_w;
+    begin = s_boff[bucket];
+    end = s_boff[bucket + 1];
+    for (i = begin; i < end; i++) {
+        *live_px(live, s_bx[i], s_by[i]) = save[i - begin];
+    }
+}
+
+static void stamp_baked_cap(int bucket, int red)
+{
+    unsigned i;
+    unsigned begin;
+    unsigned end;
+    uint8_t *live;
+    const uint32_t *color;
+    uint32_t *save;
+    if (bucket < 0 || s_bsave_w == 0) {
+        return;
+    }
+    live = red ? s_live_r : s_live_w;
+    color = red ? s_bcr : s_bcw;
+    save = red ? s_bsave_r : s_bsave_w;
+    begin = s_boff[bucket];
+    end = s_boff[bucket + 1];
+    for (i = begin; i < end; i++) {
+        unsigned k = i - begin;
+        unsigned x = s_bx[i];
+        unsigned y = s_by[i];
+        save[k] = *live_px(live, x, y);
+        *live_px(live, x, y) = color[i];
+    }
+}
+
 static void sync_live(int rpm)
 {
     float end_tr = 0.f;
@@ -823,6 +868,42 @@ static void sync_live(int rpm)
         if (to > (int)BUCKETS - 1) {
             to = (int)BUCKETS - 1;
         }
+    }
+    if (s_cap_baked) {
+        int show_red = rpm >= REDLINE_RPM;
+        /* The tube already steps once per degree. The round cap stays on
+           that step, and only the plate about to be shown is restamped. */
+        if (s_cap_bucket != to) {
+            if (s_w_cap >= 0) {
+                restore_baked_cap(s_w_cap, 0);
+                s_w_cap = -1;
+            }
+            if (s_r_cap >= 0) {
+                restore_baked_cap(s_r_cap, 1);
+                s_r_cap = -1;
+            }
+        }
+        if (to != s_bkt) {
+            if (to > s_bkt) {
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[s_bkt + 1], s_woff[to + 1], 1);
+                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[s_bkt + 1], s_roff[to + 1], 1);
+            } else {
+                apply_span(s_live_w, s_white, s_w_on, s_w_off, s_woff[to + 1], s_woff[s_bkt + 1], 0);
+                apply_span(s_live_r, s_red, s_r_on, s_r_off, s_roff[to + 1], s_roff[s_bkt + 1], 0);
+            }
+            s_bkt = to;
+        }
+        if (to >= 0 && show_red && s_r_cap != to) {
+            stamp_baked_cap(to, 1);
+            s_r_cap = to;
+        } else if (to >= 0 && !show_red && s_w_cap != to) {
+            stamp_baked_cap(to, 0);
+            s_w_cap = to;
+        }
+        s_cap_bucket = to;
+        return;
+    }
+    if (to >= 0) {
         ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
         fx = sinf(ang);
         fy = cosf(ang);
@@ -924,7 +1005,104 @@ static void build_caps(void)
     s_cap_save_r = calloc(s_cap_n, sizeof(uint32_t));
     if (s_cap_save_w == 0 || s_cap_save_r == 0) {
         s_cap_n = 0;
+        return;
     }
+    bake_cap_buckets();
+}
+
+/* Final cap color at every 1° step. Runtime then stores those words
+   instead of blending the under plate and the ticks again. */
+static void bake_cap_buckets(void)
+{
+    unsigned total = 0;
+    unsigned maxn = 0;
+    unsigned n = 0;
+    int b;
+    if (s_under == 0 || s_over == 0 || s_cap_n == 0) {
+        return;
+    }
+    for (b = 0; b < (int)BUCKETS; b++) {
+        float end_tr = (float)b + 0.5f;
+        float ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
+        float fx = sinf(ang);
+        float fy = cosf(ang);
+        unsigned c = 0;
+        unsigned i;
+        const uint8_t *w = s_cap_w;
+        for (i = 0; i < s_cap_n; i++) {
+            int dx = (int)(int8_t)w[0];
+            int dy = (int)(int8_t)w[1];
+            if ((float)dx * fx + (float)dy * fy > 0.f) {
+                c++;
+            }
+            w += 6;
+        }
+        total += c;
+        if (c > maxn) {
+            maxn = c;
+        }
+    }
+    if (total == 0 || total > 700000u) {
+        return;
+    }
+    s_bx = psram((size_t)total * sizeof(uint16_t));
+    s_by = psram((size_t)total * sizeof(uint16_t));
+    s_bcw = psram((size_t)total * sizeof(uint32_t));
+    s_bcr = psram((size_t)total * sizeof(uint32_t));
+    s_bsave_w = calloc(maxn, sizeof(uint32_t));
+    s_bsave_r = calloc(maxn, sizeof(uint32_t));
+    if (s_bx == 0 || s_by == 0 || s_bcw == 0 || s_bcr == 0 || s_bsave_w == 0 || s_bsave_r == 0) {
+        return;
+    }
+    for (b = 0; b < (int)BUCKETS; b++) {
+        float end_tr = (float)b + 0.5f;
+        float ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
+        float fx = sinf(ang);
+        float fy = cosf(ang);
+        int tx = (int)(360.f + 299.f * cosf(ang) + 0.5f);
+        int ty = (int)(360.f - 299.f * sinf(ang) + 0.5f);
+        unsigned i;
+        const uint8_t *w = s_cap_w;
+        const uint8_t *r = s_cap_r;
+        s_boff[b] = n;
+        for (i = 0; i < s_cap_n; i++) {
+            int dx = (int)(int8_t)w[0];
+            int dy = (int)(int8_t)w[1];
+            int x = tx + dx;
+            int y = ty + dy;
+            if ((float)dx * fx + (float)dy * fy > 0.f && (unsigned)x < FACE_W && (unsigned)y < FACE_W) {
+                size_t o;
+                if (n >= total) {
+                    return;
+                }
+                o = ((size_t)y * FACE_W + (size_t)x) * 4u;
+                uint32_t cw = (uint32_t)w[5] | ((uint32_t)w[4] << 8) | ((uint32_t)w[3] << 16) | ((uint32_t)w[2] << 24);
+                uint32_t cr = (uint32_t)r[5] | ((uint32_t)r[4] << 8) | ((uint32_t)r[3] << 16) | ((uint32_t)r[2] << 24);
+                uint32_t top = px_bgra(s_over + o);
+                uint32_t bg = px_bgra(s_under + o);
+                s_bx[n] = (uint16_t)x;
+                s_by[n] = (uint16_t)y;
+                s_bcw[n] = over_bgra(over_bgra(bg, cw), top);
+                s_bcr[n] = over_bgra(over_bgra(bg, cr), top);
+                n++;
+            }
+            w += 6;
+            r += 6;
+        }
+    }
+    s_boff[BUCKETS] = n;
+    s_cap_baked = 1;
+    /* The per-degree tables replace the cap sprite. Free it before the
+       digit sprite asks for internal RAM. */
+    free(s_cap_w);
+    free(s_cap_r);
+    free(s_cap_save_w);
+    free(s_cap_save_r);
+    s_cap_w = 0;
+    s_cap_r = 0;
+    s_cap_save_w = 0;
+    s_cap_save_r = 0;
+    s_cap_n = 0;
 }
 
 static void blit_sprite(uint16_t *fb)
@@ -1028,10 +1206,10 @@ void face_zoom(const uint8_t *play)
     zoom_nearest(play, s_zoom[s_zoom_next]);
     s_zoom_show = s_zoom_next;
     s_zoom_next ^= 1;
-    s_us_zoom = esp_timer_get_time() - t0;
+    s_us_zoom = esp_timer_get_time() - t0 - s_zoom_pause;
 }
 
-int face_blend_begin(uint16_t *fb, int rpm)
+int face_blend_begin(uint16_t *fb, int rpm, float spd_kmh)
 {
     int64_t t0;
     uint8_t *live;
@@ -1041,6 +1219,11 @@ int face_blend_begin(uint16_t *fb, int rpm)
     t0 = esp_timer_get_time();
     sync_live(rpm);
     s_us_sweep = esp_timer_get_time() - t0;
+    s_out_fb = fb;
+    s_out_kmh = face_kmh(spd_kmh);
+    s_digit_phase = 0;
+    s_us_plate = 0;
+    s_us_digit = 0;
     live = (rpm >= REDLINE_RPM) ? s_live_r : s_live_w;
     s_ppa_kick = esp_timer_get_time();
     if (!ppa_blend_rect(s_zoom[s_zoom_show], FACE_W, FACE_W, 0, 0, FACE_W, FACE_W,
@@ -1049,31 +1232,79 @@ int face_blend_begin(uint16_t *fb, int rpm)
                         s_ppa_sem != 0)) {
         cpu_plate(s_zoom[s_zoom_show], live, fb);
         s_us_plate = esp_timer_get_time() - s_ppa_kick;
+        s_digit_phase = 3;
         return 1;
     }
+    s_digit_phase = 1;
     return 1;
+}
+
+static void copy_digits(uint16_t *fb)
+{
+    int y;
+    if (s_dig_out == 0 || s_sp_h <= 0) {
+        return;
+    }
+    for (y = 0; y < s_sp_h; y++) {
+        memcpy(fb + ((size_t)s_sp_y + (size_t)y) * FACE_W + (size_t)s_sp_x,
+               s_dig_out + (size_t)y * (size_t)s_sp_w,
+               (size_t)s_sp_w * sizeof(uint16_t));
+    }
+}
+
+static void start_digits(void)
+{
+    int64_t t0;
+    uint32_t scratch_bytes;
+    if (s_out_fb == 0 || s_digit_phase == 2) {
+        return;
+    }
+    t0 = esp_timer_get_time();
+    if (s_shown_kmh != s_out_kmh) {
+        rebuild_sprite(s_out_kmh);
+    }
+    if (s_sprite == 0 || s_dig_out == 0 || s_blend == 0 || s_sp_w <= 0) {
+        s_us_digit = esp_timer_get_time() - t0;
+        s_digit_phase = 3;
+        return;
+    }
+    scratch_bytes = ((uint32_t)s_sp_w * (uint32_t)s_sp_h * 2u + 63u) & ~63u;
+    if (!ppa_blend_rect(s_out_fb, FACE_W, FACE_W, (uint32_t)s_sp_x, (uint32_t)s_sp_y,
+                        (uint32_t)s_sp_w, (uint32_t)s_sp_h,
+                        s_sprite, (uint32_t)s_sp_w, (uint32_t)s_sp_h,
+                        s_dig_out, (uint32_t)s_sp_w, (uint32_t)s_sp_h, scratch_bytes,
+                        0, 0, s_ppa_sem != 0)) {
+        s_us_digit = esp_timer_get_time() - t0;
+        s_digit_phase = 3;
+        return;
+    }
+    s_us_digit = esp_timer_get_time() - t0;
+    s_digit_phase = 2;
 }
 
 void face_blend_end(uint16_t *fb, float spd_kmh)
 {
-    int64_t t0;
     int64_t t1;
-    int64_t rebuild;
-    int kmh;
     if (!s_ready || fb == 0) {
         return;
     }
-    t0 = esp_timer_get_time();
-    kmh = face_kmh(spd_kmh);
-    if (s_shown_kmh != kmh) {
-        rebuild_sprite(kmh);
+    s_out_fb = fb;
+    s_out_kmh = face_kmh(spd_kmh);
+    if (s_digit_phase == 1) {
+        t1 = esp_timer_get_time();
+        ppa_wait();
+        s_us_plate = esp_timer_get_time() - t1;
+        s_digit_phase = 0;
+        start_digits();
     }
-    rebuild = esp_timer_get_time() - t0;
     t1 = esp_timer_get_time();
-    ppa_wait();
-    s_us_plate = esp_timer_get_time() - t1;
-    t1 = esp_timer_get_time();
-    paint_digits(fb, kmh);
-    s_us_digit = rebuild + (esp_timer_get_time() - t1);
+    if (s_digit_phase == 2) {
+        ppa_wait();
+        copy_digits(fb);
+    } else {
+        paint_digits(fb, s_out_kmh);
+    }
+    s_us_digit += esp_timer_get_time() - t1;
+    s_digit_phase = 0;
     s_last_us = s_us_sweep + s_us_zoom + s_us_plate + s_us_digit;
 }

@@ -8,10 +8,10 @@ int face_prepare(void);
 /* Copy the 144 scene into the next nearest-neighbor zoom buffer. */
 void face_zoom(const uint8_t *play);
 
-/* Start the plate blend of the zoom already finished. Returns 0 if the
-   tach is not loaded. The blend runs while the caller draws and zooms
-   the next scene. */
-int face_blend_begin(uint16_t *fb, int rpm);
+/* Start the plate blend of the zoom already finished. spd_kmh is the
+   speed drawn on top of that plate; its blend can start while the
+   caller zooms the next scene. Returns 0 if the tach is not loaded. */
+int face_blend_begin(uint16_t *fb, int rpm, float spd_kmh);
 
 /* Wait for that blend, then composite the speed digits. */
 void face_blend_end(uint16_t *fb, float spd_kmh);

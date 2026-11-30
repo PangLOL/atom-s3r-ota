@@ -196,7 +196,7 @@ void app_main(void)
             /* The blend uses the zoom from last time. While it runs, draw
                and zoom the scene for the next present. Sonic is one
                present behind the tach; the sweep and digits are current. */
-            if (!face_blend_begin((uint16_t *)fb[which], rpm)) {
+            if (!face_blend_begin((uint16_t *)fb[which], rpm, spd)) {
                 scene_draw(play, rpm, spd, tps, clt, 0, anim, dt);
                 zoom_frame(play, fb[which]);
             } else {
