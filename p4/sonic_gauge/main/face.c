@@ -82,6 +82,21 @@ static int s_sp_h;
 static int s_shown_kmh;
 static int s_sprite_internal;
 static int s_place_d[3];
+
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    uint16_t n;
+    uint16_t off;
+} glyph_run_t;
+
+static glyph_run_t *s_drun[10];
+static uint32_t *s_dcol[10];
+static unsigned s_drun_n[10];
+static glyph_run_t *s_krun;
+static uint32_t *s_kcol;
+static unsigned s_krun_n;
+static int s_runs_ready;
 static uint16_t *s_zoom[2];
 static int s_zoom_show;
 static int s_zoom_next;
@@ -116,6 +131,9 @@ static uint32_t *s_bsave_w;
 static uint32_t *s_bsave_r;
 static int s_cap_bucket = -1;
 static int s_cap_baked;
+static int s_heavy_sw;
+static int s_defer_n;
+static int s_digits_synced;
 static int s_w_cap = -1;
 static int s_r_cap = -1;
 static uint16_t *s_out_fb;
@@ -277,6 +295,7 @@ static int parse(const uint8_t *raw, unsigned long len)
 
 static int bake_live(void);
 static void build_sprite(void);
+static uint32_t over_bgra(uint32_t dst, uint32_t src);
 static void bake_cap_buckets(void);
 static void build_caps(void);
 
@@ -346,14 +365,14 @@ int face_prepare(void)
         ESP_LOGE(TAG, "live plate alloc failed");
         return 0;
     }
-    build_caps();
     build_sprite();
+    build_caps();
     open_ppa();
     s_ready = 1;
-    ESP_LOGI(TAG, "saber white %u red %u baked %u sprite %dx%d %s ppa %s",
+    ESP_LOGI(TAG, "saber white %u red %u baked %u sprite %dx%d %s runs %s ppa %s",
              s_white_n, s_red_n, s_cap_baked ? s_boff[BUCKETS] : 0,
              s_sp_w, s_sp_h, s_sprite_internal ? "iram" : "psram",
-             s_blend ? "yes" : "no");
+             s_runs_ready ? "yes" : "no", s_blend ? "yes" : "no");
     return 1;
 }
 
@@ -566,6 +585,168 @@ static int bake_live(void)
     return 1;
 }
 
+static const uint8_t *s_sort_pix;
+
+static int cmp_pix_idx(const void *a, const void *b)
+{
+    unsigned ia = *(const unsigned *)a;
+    unsigned ib = *(const unsigned *)b;
+    unsigned ya = rd16(s_sort_pix + ia * 8u + 2u);
+    unsigned yb = rd16(s_sort_pix + ib * 8u + 2u);
+    unsigned xa;
+    unsigned xb;
+    if (ya != yb) {
+        return (ya < yb) ? -1 : 1;
+    }
+    xa = rd16(s_sort_pix + ia * 8u);
+    xb = rd16(s_sort_pix + ib * 8u);
+    return (xa > xb) - (xa < xb);
+}
+
+/* One horizontal run per ink row. Rebuilding a number is then a few
+   sequential copies instead of a scatter through the raw lists. */
+static int bake_runs(const uint8_t *pix, unsigned n, glyph_run_t **out_runs, uint32_t **out_cols, unsigned *out_nr)
+{
+    unsigned *idx;
+    unsigned i;
+    unsigned runs_n = 0;
+    unsigned cols_n = 0;
+    unsigned prev_x = 0;
+    unsigned prev_y = 0xFFFFFFFFu;
+    glyph_run_t *runs;
+    uint32_t *cols;
+    unsigned ri = 0;
+    unsigned ci = 0;
+    if (n == 0 || pix == 0) {
+        return 0;
+    }
+    idx = malloc((size_t)n * sizeof(unsigned));
+    if (idx == 0) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        idx[i] = i;
+    }
+    s_sort_pix = pix;
+    qsort(idx, n, sizeof(unsigned), cmp_pix_idx);
+    for (i = 0; i < n; i++) {
+        unsigned x = rd16(pix + idx[i] * 8u);
+        unsigned y = rd16(pix + idx[i] * 8u + 2u);
+        if (y == prev_y && x == prev_x) {
+            /* Duplicate sample. Composite it into the pixel already counted. */
+        } else if (y != prev_y || x != prev_x + 1u) {
+            runs_n++;
+            cols_n++;
+        } else {
+            cols_n++;
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    runs = heap_caps_malloc((size_t)runs_n * sizeof(glyph_run_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (runs == 0) {
+        runs = psram((size_t)runs_n * sizeof(glyph_run_t));
+    }
+    cols = psram((size_t)cols_n * sizeof(uint32_t));
+    if (runs == 0 || cols == 0) {
+        free(idx);
+        free(runs);
+        free(cols);
+        return 0;
+    }
+    memset(cols, 0, (size_t)cols_n * sizeof(uint32_t));
+    prev_y = 0xFFFFFFFFu;
+    for (i = 0; i < n; i++) {
+        const uint8_t *p = pix + idx[i] * 8u;
+        unsigned x = rd16(p);
+        unsigned y = rd16(p + 2);
+        uint32_t src = (uint32_t)p[7] | ((uint32_t)p[6] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[4] << 24);
+        if (ri == 0 || y != prev_y || x > prev_x + 1u) {
+            if (ri >= runs_n || ci >= cols_n) {
+                free(idx);
+                free(runs);
+                free(cols);
+                return 0;
+            }
+            runs[ri].x = (uint16_t)x;
+            runs[ri].y = (uint16_t)y;
+            runs[ri].n = 0;
+            runs[ri].off = (uint16_t)ci;
+            ri++;
+        }
+        if (runs[ri - 1].n > 0 && x == prev_x && y == prev_y) {
+            uint32_t *dst = cols + runs[ri - 1].off + runs[ri - 1].n - 1u;
+            if (*dst == 0u || (src >> 24) == 255u) {
+                *dst = src;
+            } else {
+                *dst = over_bgra(*dst, src);
+            }
+        } else {
+            if (ci >= cols_n) {
+                free(idx);
+                free(runs);
+                free(cols);
+                return 0;
+            }
+            cols[ci++] = src;
+            runs[ri - 1].n++;
+        }
+        prev_x = x;
+        prev_y = y;
+    }
+    free(idx);
+    *out_runs = runs;
+    *out_cols = cols;
+    *out_nr = ri;
+    return 1;
+}
+
+static void blit_runs(const glyph_run_t *runs, unsigned nr, const uint32_t *cols, int ox)
+{
+    unsigned r;
+    if (runs == 0 || cols == 0 || s_sprite == 0) {
+        return;
+    }
+    for (r = 0; r < nr; r++) {
+        int x = (int)runs[r].x + ox - s_sp_x;
+        int y = (int)runs[r].y - s_sp_y;
+        unsigned n = runs[r].n;
+        const uint32_t *src;
+        uint32_t *dst;
+        unsigned i;
+        if ((unsigned)y >= (unsigned)s_sp_h || n == 0) {
+            continue;
+        }
+        if (x < 0) {
+            unsigned skip = (unsigned)(-x);
+            if (skip >= n) {
+                continue;
+            }
+            x = 0;
+            n -= skip;
+            src = cols + runs[r].off + skip;
+        } else {
+            src = cols + runs[r].off;
+        }
+        if ((unsigned)x >= (unsigned)s_sp_w) {
+            continue;
+        }
+        if (x + (int)n > s_sp_w) {
+            n = (unsigned)(s_sp_w - x);
+        }
+        dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
+        for (i = 0; i < n; i++) {
+            uint32_t s = src[i];
+            uint32_t d = dst[i];
+            if (d == 0u || (s >> 24) == 255u) {
+                dst[i] = s;
+            } else if ((s >> 24) != 0u) {
+                dst[i] = over_bgra(d, s);
+            }
+        }
+    }
+}
+
 static void consider_xy(int x, int y, int *x0, int *y0, int *x1, int *y1)
 {
     if (x < *x0) {
@@ -649,6 +830,15 @@ static void build_sprite(void)
     s_place_d[1] = -1;
     s_place_d[2] = -1;
     s_shown_kmh = -1;
+    s_runs_ready = 1;
+    for (d = 0; d < 10; d++) {
+        if (!bake_runs(s_digits[d], s_digit_n[d], &s_drun[d], &s_dcol[d], &s_drun_n[d])) {
+            s_runs_ready = 0;
+        }
+    }
+    if (!bake_runs(s_kmh, s_kmh_n, &s_krun, &s_kcol, &s_krun_n)) {
+        s_runs_ready = 0;
+    }
 }
 
 static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
@@ -720,15 +910,41 @@ static void rebuild_sprite(int kmh)
         s_shown_kmh = kmh;
         return;
     }
-    /* Digits overlap each other and KM/H, so clear the whole readout and
-       draw it once. The sprite lives in internal RAM when it fits. */
+    /* Digits overlap each other and KM/H, so clear the readout and draw
+       it once, back to front. */
     memset(s_sprite, 0, (size_t)s_sp_w * (size_t)s_sp_h * 4u);
+    if (s_runs_ready) {
+        blit_runs(s_drun[next[0]], s_drun_n[next[0]], s_dcol[next[0]], 0);
+        blit_runs(s_drun[next[1]], s_drun_n[next[1]], s_dcol[next[1]], 65);
+        blit_runs(s_drun[next[2]], s_drun_n[next[2]], s_dcol[next[2]], 130);
+        blit_runs(s_krun, s_krun_n, s_kcol, 0);
+    } else {
+        for (i = 0; i < 3; i++) {
+            write_digit(i, next[i], 0);
+        }
+        plot_sprite(s_kmh, s_kmh_n, 0);
+    }
     for (i = 0; i < 3; i++) {
-        write_digit(i, next[i], 0);
         s_place_d[i] = next[i];
     }
-    plot_sprite(s_kmh, s_kmh_n, 0);
     s_shown_kmh = kmh;
+}
+
+/* A degree step already fills the spare under 33 ms. Hold a new speed
+   number for a frame or two so the two updates do not share a present. */
+static void digits_sync(int kmh)
+{
+    s_digits_synced = 1;
+    if (s_shown_kmh == kmh) {
+        s_defer_n = 0;
+        return;
+    }
+    if (s_shown_kmh >= 0 && s_heavy_sw && s_defer_n < 2) {
+        s_defer_n++;
+        return;
+    }
+    rebuild_sprite(kmh);
+    s_defer_n = 0;
 }
 
 static void apply_span(uint8_t *live, const uint8_t *pix, const uint32_t *on, const uint32_t *off,
@@ -847,6 +1063,12 @@ static void stamp_baked_cap(int bucket, int red)
     }
 }
 
+static void mark_sw(int bkt0, int w0, int r0, int tip0, int x0, int y0)
+{
+    s_heavy_sw = (s_bkt != bkt0 || s_w_cap != w0 || s_r_cap != r0 || s_tip_on != tip0
+                  || s_tip_x != x0 || s_tip_y != y0);
+}
+
 static void sync_live(int rpm)
 {
     float end_tr = 0.f;
@@ -857,6 +1079,12 @@ static void sync_live(int rpm)
     int tx = s_tip_x;
     int ty = s_tip_y;
     int move_cap;
+    int bkt0 = s_bkt;
+    int w0 = s_w_cap;
+    int r0 = s_r_cap;
+    int tip0 = s_tip_on;
+    int x0 = s_tip_x;
+    int y0 = s_tip_y;
     if (rpm <= 0) {
         to = -1;
     } else {
@@ -901,6 +1129,7 @@ static void sync_live(int rpm)
             s_w_cap = to;
         }
         s_cap_bucket = to;
+        mark_sw(bkt0, w0, r0, tip0, x0, y0);
         return;
     }
     if (to >= 0) {
@@ -933,6 +1162,7 @@ static void sync_live(int rpm)
         s_tip_fy = fy;
         s_tip_on = 1;
     }
+    mark_sw(bkt0, w0, r0, tip0, x0, y0);
 }
 
 /* One round cap, built once from the cross-section. Only the forward half
@@ -1127,8 +1357,8 @@ static void blit_sprite(uint16_t *fb)
 static void paint_digits(uint16_t *fb, int kmh)
 {
     uint32_t scratch_bytes;
-    if (s_shown_kmh != kmh) {
-        rebuild_sprite(kmh);
+    if (!s_digits_synced) {
+        digits_sync(kmh);
     }
     if (s_sprite == 0 || s_dig_out == 0 || s_blend == 0) {
         blit_sprite(fb);
@@ -1167,6 +1397,19 @@ static int face_kmh(float spd_kmh)
         kmh = 999;
     }
     return kmh;
+}
+
+void face_mem(unsigned *baked_px, int *sprite_iram, int *row_runs)
+{
+    if (baked_px) {
+        *baked_px = s_cap_baked ? s_boff[BUCKETS] : 0;
+    }
+    if (sprite_iram) {
+        *sprite_iram = s_sprite_internal;
+    }
+    if (row_runs) {
+        *row_runs = s_runs_ready;
+    }
 }
 
 void face_split(int64_t *zoom, int64_t *sweep, int64_t *plate, int64_t *digits)
@@ -1221,6 +1464,7 @@ int face_blend_begin(uint16_t *fb, int rpm, float spd_kmh)
     s_us_sweep = esp_timer_get_time() - t0;
     s_out_fb = fb;
     s_out_kmh = face_kmh(spd_kmh);
+    s_digits_synced = 0;
     s_digit_phase = 0;
     s_us_plate = 0;
     s_us_digit = 0;
@@ -1260,9 +1504,7 @@ static void start_digits(void)
         return;
     }
     t0 = esp_timer_get_time();
-    if (s_shown_kmh != s_out_kmh) {
-        rebuild_sprite(s_out_kmh);
-    }
+    digits_sync(s_out_kmh);
     if (s_sprite == 0 || s_dig_out == 0 || s_blend == 0 || s_sp_w <= 0) {
         s_us_digit = esp_timer_get_time() - t0;
         s_digit_phase = 3;

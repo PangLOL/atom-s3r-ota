@@ -21,3 +21,7 @@ int64_t face_last_us(void);
 
 /* Last frame split: nearest zoom, sweep/cap update, full-plate blend, digits. */
 void face_split(int64_t *zoom, int64_t *sweep, int64_t *plate, int64_t *digits);
+
+/* Cap-table pixels, whether the speed sprite is in internal RAM, and
+   whether digits rebuild from row runs. */
+void face_mem(unsigned *baked_px, int *sprite_iram, int *row_runs);

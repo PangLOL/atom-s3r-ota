@@ -252,13 +252,18 @@ void app_main(void)
             int64_t pp = 0;
             int64_t dg = 0;
             face_split(&zm, &sw, &pp, &dg);
+            unsigned baked = 0;
+            int iram = 0;
+            int runs = 0;
+            face_mem(&baked, &iram, &runs);
             ESP_LOGI(TAG,
-                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld face=%lld fps=%d over=%d radio=%d zm=%lld sw=%lld pp=%lld dg=%lld",
+                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld face=%lld fps=%d over=%d radio=%d zm=%lld sw=%lld pp=%lld dg=%lld bk=%u ram=%s run=%d",
                      rpm, spd, tps, clt, sample.flags, sample.seq, (unsigned)sample.age_ms, pkts,
                      sample.bad_magic, sample.bad_len, sample.bad_crc,
                      (long long)draw_us, (long long)draw_max, (long long)face_last_us(),
                      presents, overruns, radio_ok,
-                     (long long)zm, (long long)sw, (long long)pp, (long long)dg);
+                     (long long)zm, (long long)sw, (long long)pp, (long long)dg,
+                     baked, iram ? "iram" : "psram", runs);
             if (sample.seen && sample.age_ms > 1000 && last_age <= 1000) {
                 ESP_LOGW(TAG, "now gap %u", (unsigned)sample.age_ms);
             }
