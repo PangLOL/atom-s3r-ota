@@ -6,8 +6,10 @@
  * the 720 panel with no repeated-edge rim. Presented on a 16667 us slot.
  * Sprite frames stay on the 15 fps clock. Boost sequences the packed
  * aura, shockwave, barrier, and sparks, and every one of those layers
- * is a saturating add. Index 0 stays empty. Samples are the 16-byte
- * gauge-link packet.
+ * is a saturating add. Index 0 stays empty. A prerendered 720 tach
+ * (vignette, horseshoe, ticks, numerals) is composited after the zoom.
+ * Only the sweep and the km/h digits are redrawn every present.
+ * Samples are the 16-byte gauge-link packet.
  */
 
 #include <string.h>
@@ -22,6 +24,7 @@
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
 
+#include "face.h"
 #include "gh_blit.h"
 #include "pix6.h"
 #include "radio.h"
@@ -109,6 +112,9 @@ void app_main(void)
     if (!scene_prepare()) {
         return;
     }
+    if (!face_prepare()) {
+        ESP_LOGW(TAG, "tach overlay unavailable");
+    }
     int radio_ok = radio_start();
     if (!radio_ok) {
         ESP_LOGE(TAG, "radio failed");
@@ -181,6 +187,7 @@ void app_main(void)
         }
         if (panel) {
             zoom_frame(play, fb[which]);
+            face_draw((uint16_t *)fb[which], rpm, spd);
             err = esp_lcd_panel_draw_bitmap(panel, 0, 0, DST, DST, fb[which]);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "draw failed %s", esp_err_to_name(err));
@@ -210,10 +217,11 @@ void app_main(void)
             int pkts = sample.packets - last_packets;
             last_packets = sample.packets;
             ESP_LOGI(TAG,
-                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld fps=%d over=%d radio=%d",
+                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld face=%lld fps=%d over=%d radio=%d",
                      rpm, spd, tps, clt, sample.flags, sample.seq, (unsigned)sample.age_ms, pkts,
                      sample.bad_magic, sample.bad_len, sample.bad_crc,
-                     (long long)draw_us, (long long)draw_max, presents, overruns, radio_ok);
+                     (long long)draw_us, (long long)draw_max, (long long)face_last_us(),
+                     presents, overruns, radio_ok);
             if (sample.seen && sample.age_ms > 1000 && last_age <= 1000) {
                 ESP_LOGW(TAG, "now gap %u", (unsigned)sample.age_ms);
             }

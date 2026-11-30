@@ -712,10 +712,7 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     blit_add_fx(frame, "fx_bar", s_bar_i, BAR_X, BAR_Y);
     blit_add_fx(frame, "fx_spark", s_spark_i, SPARK_X, SPARK_Y);
 
-    const pix_frame_t *hud = pix_find("hud_gauge");
-    if (hud) {
-        pix_blit(frame, SCENE_W, SCENE_H, hud, HUD_X, HUD_Y, 0, SCENE_H, 1);
-    }
-    gh_draw_hud_digits(frame, SCENE_W, SCENE_H,
-                       HUD_X + HUD_BAR_DX, HUD_Y + HUD_BAR_DY, s_ring_total);
+    /* s_ring_total stays in RAM for the session. The 720 tach face paints
+       km/h in this opening, so the old ring HUD is not drawn on top of it. */
+    (void)s_ring_total;
 }
