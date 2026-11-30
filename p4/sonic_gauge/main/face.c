@@ -23,8 +23,7 @@ extern const uint8_t face_bin_end[] asm("_binary_face_bin_end");
 #define BUCKETS 271
 #define REDLINE_RPM 6920
 #define START_DEG 225.728f
-#define TIP_BACK 16.f
-#define TIP_HALF 120
+#define CAP_R 40
 
 /* Cross-section of the rendered saber, 0 at the centerline. The moving
    tip is this profile swept around the cap, so the end stays round. */
@@ -75,6 +74,9 @@ static unsigned s_kmh_n;
 static unsigned s_digit_n[10];
 static unsigned s_woff[BUCKETS + 1];
 static unsigned s_roff[BUCKETS + 1];
+static uint8_t *s_cap_w;
+static uint8_t *s_cap_r;
+static unsigned s_cap_n;
 static ppa_client_handle_t s_blend;
 static int s_ready;
 static int s_blend_warned;
@@ -100,24 +102,17 @@ static uint16_t pack565(unsigned r, unsigned g, unsigned b)
     return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
+/* Straight-alpha source-over. pr/pg/pb are the real color, not premultiplied.
+   Adding the raw color and clamping turned every faint white feather solid. */
 static uint16_t over565(uint16_t dst, unsigned pr, unsigned pg, unsigned pb, unsigned a)
 {
     unsigned ia = 255u - a;
     unsigned dr = (dst >> 11) << 3;
     unsigned dg = ((dst >> 5) & 63u) << 2;
     unsigned db = (dst & 31u) << 3;
-    unsigned r = pr + ((dr * ia) >> 8);
-    unsigned g = pg + ((dg * ia) >> 8);
-    unsigned b = pb + ((db * ia) >> 8);
-    if (r > 255u) {
-        r = 255u;
-    }
-    if (g > 255u) {
-        g = 255u;
-    }
-    if (b > 255u) {
-        b = 255u;
-    }
+    unsigned r = ((pr * a + dr * ia) * 257u) >> 16;
+    unsigned g = ((pg * a + dg * ia) * 257u) >> 16;
+    unsigned b = ((pb * a + db * ia) * 257u) >> 16;
     return pack565(r, g, b);
 }
 
@@ -250,8 +245,11 @@ static void stamp_argb(uint8_t *dst, const uint8_t *pix, unsigned n)
         }
         pix += 8;
     }
-    esp_cache_msync(dst, ARGB_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    /* C2M may be unaligned. M2C may not: the P4 rejects that flag and logs it. */
+    esp_cache_msync(dst, ARGB_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
+
+static void build_caps(void);
 
 static int open_ppa(void)
 {
@@ -309,10 +307,11 @@ int face_prepare(void)
         s_argb_r = 0;
         ESP_LOGW(TAG, "sweep stays on the cpu");
     }
+    build_caps();
     open_ppa();
     s_ready = 1;
-    ESP_LOGI(TAG, "saber white %u red %u ppa %s sweep-hw %s",
-             s_white_n, s_red_n, s_blend ? "yes" : "no", s_argb_w ? "yes" : "no");
+    ESP_LOGI(TAG, "saber white %u red %u cap %u ppa %s sweep-hw %s",
+             s_white_n, s_red_n, s_cap_n, s_blend ? "yes" : "no", s_argb_w ? "yes" : "no");
     return 1;
 }
 
@@ -397,7 +396,8 @@ static int ppa_blend(const uint16_t *bg, const uint8_t *fg, uint16_t *out)
         }
         return 0;
     }
-    esp_cache_msync(out, RGB_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    /* The driver already invalidates the output before the DMA write.
+       A second M2C with UNALIGNED is what flooded the log on device. */
     return 1;
 }
 
@@ -435,102 +435,94 @@ static void restore_list(uint16_t *dst, const uint16_t *src, const uint8_t *pix,
     }
 }
 
-static float sweep_travel(int x, int y)
+/* One round cap, built once from the cross-section. Blitting it is a few
+   thousand pixels. The old per-frame 240x240 atan2 pass was most of the 90 ms. */
+static unsigned fill_cap(uint8_t *dst, int red)
 {
-    float dx = (x + 0.5f) - 360.f;
-    float dy = 360.f - (y + 0.5f);
-    float ang = atan2f(dy, dx) * (180.f / 3.14159265f);
-    float tr;
-    if (ang < 0.f) {
-        ang += 360.f;
-    }
-    tr = START_DEG - ang;
-    if (tr < 0.f) {
-        tr += 360.f;
-    }
-    if (tr > 300.f) {
-        tr = 0.f;
-    }
-    return tr;
-}
-
-/* The stored arc is one continuous stroke, so a degree cutoff is a flat
-   cut. Rebuild the moving end from the cross-section: along the arc the
-   distance is radial, and past the end it is the distance to the cap. */
-static void paint_tip(uint16_t *dst, const uint16_t *base, float tx, float ty, float end_tr, float min_tr, int red)
-{
-    int x0 = (int)tx - TIP_HALF;
-    int y0 = (int)ty - TIP_HALF;
-    int x1 = (int)tx + TIP_HALF;
-    int y1 = (int)ty + TIP_HALF;
-    int x;
+    unsigned n = 0;
     int y;
-    if (x0 < 0) {
-        x0 = 0;
-    }
-    if (y0 < 0) {
-        y0 = 0;
-    }
-    if (x1 > FACE_W - 1) {
-        x1 = FACE_W - 1;
-    }
-    if (y1 > FACE_W - 1) {
-        y1 = FACE_W - 1;
-    }
-    for (y = y0; y <= y1; y++) {
-        for (x = x0; x <= x1; x++) {
-            float tr = sweep_travel(x, y);
-            float dist;
-            int di;
+    int x;
+    for (y = -CAP_R; y <= CAP_R; y++) {
+        for (x = -CAP_R; x <= CAP_R; x++) {
+            int d2 = x * x + y * y;
+            int d = 0;
             unsigned a;
             unsigned r;
             unsigned g;
             unsigned b;
-            uint16_t *d;
-            if (tr <= min_tr) {
-                continue;
+            while ((d + 1) * (d + 1) <= d2 && d < 47) {
+                d++;
             }
-            if (tr <= end_tr) {
-                float dx = (x + 0.5f) - 360.f;
-                float dy = 360.f - (y + 0.5f);
-                dist = fabsf(sqrtf(dx * dx + dy * dy) - 299.f);
-            } else {
-                float px = (x + 0.5f) - tx;
-                float py = (y + 0.5f) - ty;
-                dist = sqrtf(px * px + py * py);
-            }
-            di = (int)(dist + 0.5f);
-            if (di < 0 || di >= 48) {
+            if (d >= 48) {
                 continue;
             }
             if (red) {
-                a = PROF_R[di][0];
-                r = PROF_R[di][1];
-                g = PROF_R[di][2];
-                b = PROF_R[di][3];
+                a = PROF_R[d][0];
+                r = PROF_R[d][1];
+                g = PROF_R[d][2];
+                b = PROF_R[d][3];
             } else {
-                a = PROF_W[di];
+                a = PROF_W[d];
                 r = 255;
                 g = 255;
                 b = 255;
             }
-            if (a < 6u) {
+            if (a < 16u) {
                 continue;
             }
-            d = dst + (size_t)y * FACE_W + (size_t)x;
+            dst[0] = (uint8_t)x;
+            dst[1] = (uint8_t)y;
+            dst[2] = (uint8_t)a;
+            dst[3] = (uint8_t)r;
+            dst[4] = (uint8_t)g;
+            dst[5] = (uint8_t)b;
+            dst += 6;
+            n++;
+        }
+    }
+    return n;
+}
+
+static void build_caps(void)
+{
+    unsigned bytes = (unsigned)(CAP_R * 2 + 1) * (unsigned)(CAP_R * 2 + 1) * 6u;
+    s_cap_w = malloc(bytes);
+    s_cap_r = malloc(bytes);
+    if (s_cap_w == 0 || s_cap_r == 0) {
+        free(s_cap_w);
+        free(s_cap_r);
+        s_cap_w = 0;
+        s_cap_r = 0;
+        s_cap_n = 0;
+        return;
+    }
+    s_cap_n = fill_cap(s_cap_w, 0);
+    fill_cap(s_cap_r, 1);
+}
+
+static void blit_cap(uint16_t *fb, int cx, int cy, const uint8_t *spr, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < n; i++) {
+        int x = cx + (int)(int8_t)spr[0];
+        int y = cy + (int)(int8_t)spr[1];
+        unsigned a = spr[2];
+        if ((unsigned)x < FACE_W && (unsigned)y < FACE_W) {
+            uint16_t *d = fb + (size_t)y * FACE_W + (size_t)x;
             if (a >= 250u) {
-                *d = pack565(r, g, b);
+                *d = pack565(spr[3], spr[4], spr[5]);
             } else {
-                *d = over565(base[(size_t)y * FACE_W + (size_t)x], r, g, b, a);
+                *d = over565(*d, spr[3], spr[4], spr[5], a);
             }
         }
+        spr += 6;
     }
 }
 
 /* 0–8 dial: 33.75° per 1000 rpm, tick 0 at 225°. Nothing at 0 rpm.
    Below 6920 rpm the whole sweep is the white saber. At and above it,
-   the whole sweep is the red saber. A long arc is one PPA blend of the
-   pre-stamped plate; the moving end is repainted round. */
+   the whole sweep is the red saber. A long arc is one PPA blend; the
+   unswept tail is copied back and a small round cap is stamped on the end. */
 static uint16_t *draw_sweep(uint16_t *base, int rpm)
 {
     const uint8_t *pix;
@@ -538,12 +530,9 @@ static uint16_t *draw_sweep(uint16_t *base, int rpm)
     const uint8_t *argb;
     unsigned n;
     unsigned max_b;
-    unsigned body_b;
     unsigned swept;
     float end_tr;
     float ang;
-    float tx;
-    float ty;
     int red;
     uint16_t *out;
     if (rpm <= 0) {
@@ -565,9 +554,6 @@ static uint16_t *draw_sweep(uint16_t *base, int rpm)
         argb = s_argb_w;
         n = s_white_n;
     }
-    ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
-    tx = 360.f + 299.f * cosf(ang);
-    ty = 360.f - 299.f * sinf(ang);
     if (end_tr >= 270.4f) {
         if (argb != 0) {
             out = (base == s_b) ? s_a : s_b;
@@ -582,30 +568,29 @@ static uint16_t *draw_sweep(uint16_t *base, int rpm)
     if (max_b > BUCKETS - 1) {
         max_b = BUCKETS - 1;
     }
-    body_b = (end_tr > TIP_BACK) ? (unsigned)(end_tr - TIP_BACK) : 0;
-    if (body_b > BUCKETS - 1) {
-        body_b = BUCKETS - 1;
-    }
     swept = off[max_b + 1];
-    if (argb != 0 && (n - swept) * 2u < swept) {
-        out = (base == s_b) ? s_a : s_b;
-        if (ppa_blend(base, argb, out)) {
+    out = base;
+    if (argb != 0 && swept * 3u > n) {
+        uint16_t *tmp = (base == s_b) ? s_a : s_b;
+        if (ppa_blend(base, argb, tmp)) {
             if (swept < n) {
-                restore_list(out, base, pix, swept, n);
+                restore_list(tmp, base, pix, swept, n);
             }
-            paint_tip(out, base, tx, ty, end_tr, end_tr - TIP_BACK, red);
-            return out;
+            out = tmp;
+        } else {
+            blend_list(base, pix, 0, swept, 0);
         }
+    } else {
+        blend_list(base, pix, 0, swept, 0);
     }
-    if (end_tr < TIP_BACK + 8.f) {
-        /* Short arc: keep the real start cap and only round the front. */
-        blend_list(base, pix, 0, off[max_b + 1], 0);
-        paint_tip(base, base, tx, ty, end_tr, end_tr, red);
-        return base;
+    if (s_cap_n != 0) {
+        ang = (START_DEG - end_tr) * (3.14159265f / 180.f);
+        blit_cap(out,
+                 (int)(360.f + 299.f * cosf(ang) + 0.5f),
+                 (int)(360.f - 299.f * sinf(ang) + 0.5f),
+                 red ? s_cap_r : s_cap_w, s_cap_n);
     }
-    blend_list(base, pix, 0, off[body_b], 0);
-    paint_tip(base, base, tx, ty, end_tr, end_tr - TIP_BACK, red);
-    return base;
+    return out;
 }
 
 static void draw_speed(uint16_t *fb, float spd_kmh)
