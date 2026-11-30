@@ -218,12 +218,18 @@ void app_main(void)
         if (wall - last_log >= 1000000) {
             int pkts = sample.packets - last_packets;
             last_packets = sample.packets;
+            int64_t zm = 0;
+            int64_t sw = 0;
+            int64_t pp = 0;
+            int64_t dg = 0;
+            face_split(&zm, &sw, &pp, &dg);
             ESP_LOGI(TAG,
-                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld face=%lld fps=%d over=%d radio=%d",
+                     "hz rpm=%d spd=%.1f tps=%d clt=%d flags=0x%02x seq=%d age=%u pkts=%d bad=%d/%d/%d draw=%lld max=%lld face=%lld fps=%d over=%d radio=%d zm=%lld sw=%lld pp=%lld dg=%lld",
                      rpm, spd, tps, clt, sample.flags, sample.seq, (unsigned)sample.age_ms, pkts,
                      sample.bad_magic, sample.bad_len, sample.bad_crc,
                      (long long)draw_us, (long long)draw_max, (long long)face_last_us(),
-                     presents, overruns, radio_ok);
+                     presents, overruns, radio_ok,
+                     (long long)zm, (long long)sw, (long long)pp, (long long)dg);
             if (sample.seen && sample.age_ms > 1000 && last_age <= 1000) {
                 ESP_LOGW(TAG, "now gap %u", (unsigned)sample.age_ms);
             }
