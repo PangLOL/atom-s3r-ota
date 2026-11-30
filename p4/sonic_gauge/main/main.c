@@ -185,6 +185,8 @@ void app_main(void)
         if (!fresh && sample.seen) {
             gh_fill_rect(play, SCENE_W, SCENE_H, 1, 1, 5, 5, pix_rgb(0xFF1744));
         }
+        /* Vignette on the 144 grid, then the sharp tach after the zoom. */
+        face_shade((uint16_t *)play, SCENE_W, SCENE_H);
         if (panel) {
             zoom_frame(play, fb[which]);
             face_draw((uint16_t *)fb[which], rpm, spd);
