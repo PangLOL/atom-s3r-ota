@@ -40,6 +40,8 @@ static const char *TAG = "sonic";
 static int s_hold_ok;
 static int s_hold_rpm;
 static float s_hold_spd;
+/* Packet count already painted. -1 so the first live packet is new. */
+static int s_arc_pkts = -1;
 
 #define DST 720
 #define SCALE 5
@@ -188,21 +190,47 @@ static float smooth(float u)
     return u * u * (3.0f - 2.0f * u);
 }
 
+static void apply_hold(const radio_sample_t *sample, int *fresh, int *rpm, float *spd,
+                       int *tps, int *clt)
+{
+    *fresh = sample->seen && sample->age_ms <= 500;
+    if (*fresh) {
+        s_hold_rpm = sample->rpm;
+        s_hold_spd = sample->spd_kmh;
+        s_hold_ok = 1;
+    }
+    *rpm = s_hold_ok ? s_hold_rpm : 0;
+    *spd = s_hold_ok ? s_hold_spd : 0.0f;
+    *tps = *fresh ? sample->tps : 0;
+    *clt = *fresh ? sample->clt : 0;
+}
+
 static void sample_live(int *rpm, float *spd, int *tps, int *clt, int *fresh, int *seen)
 {
     radio_sample_t sample;
     radio_sample(&sample);
     *seen = sample.seen;
-    *fresh = sample.seen && sample.age_ms <= 500;
-    if (*fresh) {
-        s_hold_rpm = sample.rpm;
-        s_hold_spd = sample.spd_kmh;
-        s_hold_ok = 1;
+    apply_hold(&sample, fresh, rpm, spd, tps, clt);
+}
+
+/* A new gauge packet during the idle gap starts the paint. The present
+   itself stays on the 33333 us grid. */
+static int packet_waiting(const radio_sample_t *sample)
+{
+    return sample->seen && sample->age_ms <= 500 && sample->packets != s_arc_pkts;
+}
+
+static void wait_paint(int64_t deadline, radio_sample_t *sample, int *early)
+{
+    *early = 0;
+    while (esp_timer_get_time() + 500 < deadline) {
+        radio_sample(sample);
+        if (packet_waiting(sample)) {
+            *early = 1;
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
-    *rpm = s_hold_ok ? s_hold_rpm : 0;
-    *spd = s_hold_ok ? s_hold_spd : 0.0f;
-    *tps = *fresh ? sample.tps : 0;
-    *clt = *fresh ? sample.clt : 0;
 }
 
 static void pace(int64_t *next, int64_t t0, int64_t *draw_max, int *presents, int *overruns)
@@ -451,7 +479,7 @@ void app_main(void)
         }
         face_marks_end();
         face_set_readout(-2, -2, -2);
-        face_set_catchup(1);
+        face_set_catchup(0);
         presents = 0;
         overruns = 0;
         draw_max = 0;
@@ -463,35 +491,52 @@ void app_main(void)
     }
 
     while (1) {
-        int64_t t0 = esp_timer_get_time();
-        if (next_present == 0) {
-            next_present = t0;
-        }
-        float dt = prev_us ? (float)(t0 - prev_us) / 1000000.0f : (FRAME_US / 1000000.0f);
-        prev_us = t0;
-
         radio_sample_t sample;
-        radio_sample(&sample);
-        int fresh = sample.seen && sample.age_ms <= 500;
+        int early = 0;
+        int fresh = 0;
+        int rpm = 0;
+        int tps = 0;
+        int clt = 0;
+        float spd = 0.0f;
+        int64_t t0;
+        int64_t paint_end;
+        int64_t pre_present;
+        int64_t draw_us;
+        float dt;
+        uint32_t anim;
+        uint16_t *dest;
+        memset(&sample, 0, sizeof(sample));
+        if (next_present == 0) {
+            next_present = esp_timer_get_time();
+        }
+        /* Snap the arc when the packet lands. Flip the panel on the grid. */
+        wait_paint(next_present, &sample, &early);
+        if (!early) {
+            wait_until(next_present);
+            radio_sample(&sample);
+        }
+        t0 = esp_timer_get_time();
         /* A stale gap used to force rpm and speed to 0, so a sweep hitch
            froze Sonic and the scroll. Keep the last live pair for the scene.
            The log still prints the sample's real age. */
+        apply_hold(&sample, &fresh, &rpm, &spd, &tps, &clt);
         if (fresh) {
-            s_hold_rpm = sample.rpm;
-            s_hold_spd = sample.spd_kmh;
-            s_hold_ok = 1;
+            s_arc_pkts = sample.packets;
         }
-        int rpm = s_hold_ok ? s_hold_rpm : 0;
-        float spd = s_hold_ok ? s_hold_spd : 0.0f;
-        int tps = fresh ? sample.tps : 0;
-        int clt = fresh ? sample.clt : 0;
-        uint32_t anim = (uint32_t)(t0 / ANIM_US);
-        uint16_t *dest = s_fb[s_which];
+        dt = prev_us ? (float)(t0 - prev_us) / 1000000.0f : (FRAME_US / 1000000.0f);
+        prev_us = t0;
+        anim = (uint32_t)(t0 / ANIM_US);
+        dest = s_fb[s_which];
         render_gauge(dest, rpm, spd, rpm, spd, tps, clt, anim, dt, fresh, sample.seen);
+        paint_end = esp_timer_get_time();
+        if (early) {
+            wait_until(next_present);
+        }
+        pre_present = esp_timer_get_time();
         if (s_panel) {
             present_fb(dest);
         }
-        int64_t draw_us = esp_timer_get_time() - t0;
+        draw_us = (paint_end - t0) + (esp_timer_get_time() - pre_present);
         if (draw_us > draw_max) {
             draw_max = draw_us;
         }
@@ -502,8 +547,6 @@ void app_main(void)
             int skipped = (int)(late / FRAME_US) + 1;
             overruns += skipped;
             next_present += (int64_t)skipped * FRAME_US;
-        } else {
-            wait_until(next_present);
         }
         int64_t wall = esp_timer_get_time();
         if (last_log == 0) {

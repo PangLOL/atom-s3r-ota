@@ -1382,14 +1382,14 @@ static void apply_marks(void)
     }
 }
 
-/* At most s_step_limit degrees toward want. Normal play is 1, so a radio
-   jump cannot stamp the whole arc in one present. The opening may raise it. */
+/* s_step_limit 0 snaps to the sample. The opening keeps a small cap so
+   the boot sweep stays a walk. Live play does not ease across frames. */
 static int approach_bkt(int have, int want)
 {
     int lim = s_step_limit;
     int d;
-    if (lim < 1) {
-        lim = 1;
+    if (lim <= 0) {
+        return want;
     }
     if (want > have) {
         d = want - have;
@@ -1764,8 +1764,10 @@ static int face_kmh(float spd_kmh)
 
 void face_set_catchup(int max_degrees)
 {
-    if (max_degrees < 1) {
-        max_degrees = 1;
+    /* 0 is the live snap: the next blend jumps to the rpm just sampled. */
+    if (max_degrees <= 0) {
+        s_step_limit = 0;
+        return;
     }
     if (max_degrees > 8) {
         max_degrees = 8;

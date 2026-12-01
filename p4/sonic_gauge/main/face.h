@@ -26,7 +26,8 @@ void face_split(int64_t *zoom, int64_t *sweep, int64_t *plate, int64_t *digits);
    whether digits rebuild from row runs. */
 void face_mem(unsigned *baked_px, int *sprite_iram, int *row_runs);
 
-/* Degrees of sweep applied in one present. 1 after the opening. */
+/* Degrees of sweep applied in one present. 0 snaps to the sample
+   (live face). 1..8 is the opening cap. */
 void face_set_catchup(int max_degrees);
 
 /* 1 when the drawn arc has reached the rpm last passed to the blend. */
