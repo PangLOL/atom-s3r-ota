@@ -992,14 +992,15 @@ static void chao_draw(uint8_t *frame)
     if (s_n_chao[s_chao_type] < 1) {
         return;
     }
-    /* Packed sheets: 0 and 1 are the front hover pair, 2 and 3 the side
-       chase pair facing right. Mirror the chase pair only while it
-       travels left. The exit off the left keeps face = 1, so it is not
-       mirrored. Hover frames stay unmirrored. */
+    /* 0 and 1 are the side-view chase pair, facing right. 2 and 3 are
+       the front hover pair. The desk hold was drawing 0–1 and showed
+       the flying pose, so the hover is 2–3. Mirror the chase pair only
+       while it travels left. The exit off the left keeps face = 1.
+       Hover frames stay unmirrored. */
     if (s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD) {
-        idx = s_chao_i & 1;
-    } else {
         idx = 2 + (s_chao_i & 1);
+    } else {
+        idx = s_chao_i & 1;
     }
     if (idx >= s_n_chao[s_chao_type]) {
         return;
@@ -1007,7 +1008,7 @@ static void chao_draw(uint8_t *frame)
     fr = named(k_chao_name[s_chao_type], idx);
     x = (int)s_chao_x;
     y = (int)s_chao_y;
-    if (s_chao_face || idx < 2) {
+    if (s_chao_face || idx >= 2) {
         pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
     } else {
         pix_blit_mirror(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
