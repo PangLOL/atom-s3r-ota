@@ -1,5 +1,6 @@
 #include "scene.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,27 @@ static const char *TAG = "scene";
 #define VTEC_OFF_RPM 5100
 #define SPEED_SLOW 40.0f
 #define SPEED_FAST 80.0f
+/* Atom feet (35, 91) sit at FEET_X/FEET_Y. Chao anchors move with him.
+   Cruise is 1–80 km/h. Past 80 he leaves off the left, still facing right. */
+#define CHAO_DX (FEET_X - 35)
+#define CHAO_DY (FEET_Y - 91)
+#define CHAO_LEFT_X (18 + CHAO_DX)
+#define CHAO_RIGHT_X (63 + CHAO_DX)
+#define CHAO_HEAD_Y (63 + CHAO_DY)
+#define CHAO_OFF_LEFT (-20)
+#define CHAO_OFF_RIGHT (SCENE_W + 20)
+#define CHAO_TYPES 5
+#define CHAO_FRAME_MS 500
+#define CHAO_JOIN_MS 2600
+#define CHAO_LEAVE_MS 1600
+#define CHAO_SIDE_HOLD_MS 4500
+#define CHAO_SIDE_MS 1400
+#define CHAO_DWELL_MS (5 * 60 * 1000)
+#define CHAO_DRASTIC_KMH 30.0f
+#define CHAO_DRASTIC_MS 500
+#define CHAO_BOB_JOIN 3
+#define CHAO_BOB_HOVER 8
+#define CHAO_BOB_PERIOD_MS 2400
 #define SPIN_RPM 1200
 /* A one-frame dip under 1 km/h must not snap a run into idle or spindash. */
 #define POSE_HOLD_MS 200
@@ -95,6 +117,49 @@ static int s_n_aura;
 static int s_n_boot;
 static int s_n_bar;
 static int s_n_spark;
+
+static const char *const k_chao_name[CHAO_TYPES] = {
+    "normal_chao",
+    "amy_chao",
+    "knuckles_chao",
+    "sonic_chao",
+    "tails_chao",
+};
+static int s_n_chao[CHAO_TYPES];
+
+enum {
+    CHAO_OFF = 0,
+    CHAO_JOIN,
+    CHAO_FOLLOW,
+    CHAO_LEAVE
+};
+
+enum {
+    CHAO_HOLD = 0,
+    CHAO_MOVE
+};
+
+static int s_chao_phase;
+static int s_chao_type;
+static int s_chao_joined;
+static int s_chao_i;
+static int s_chao_accum;
+static float s_chao_x;
+static float s_chao_x0;
+static float s_chao_y = CHAO_HEAD_Y;
+static int s_chao_travel;
+static int s_chao_face = 1;
+static int s_chao_bob_p;
+static int s_chao_dwell;
+static int s_chao_side;
+static int s_chao_side_phase;
+static int s_chao_side_t;
+static int s_chao_side_from;
+static int s_chao_side_to = 1;
+static float s_chao_spd;
+static int s_chao_spd_ok;
+static int s_chao_spd_age;
+static int s_chao_exit = 1;
 
 static int s_tag = TAG_IDLE;
 static int s_anim_i;
@@ -281,6 +346,11 @@ int scene_prepare(void)
              s_n_rings, s_n_sparkle);
     ESP_LOGI(TAG, "fx aura %d boot %d bar %d spark %d",
              s_n_aura, s_n_boot, s_n_bar, s_n_spark);
+    for (int i = 0; i < CHAO_TYPES; i++) {
+        s_n_chao[i] = count_prefix(k_chao_name[i]);
+    }
+    ESP_LOGI(TAG, "chao %d/%d/%d/%d/%d",
+             s_n_chao[0], s_n_chao[1], s_n_chao[2], s_n_chao[3], s_n_chao[4]);
     return 1;
 }
 
@@ -623,6 +693,259 @@ static void collect_rings(int scroll)
     s_ring_got |= gained;
 }
 
+static float chao_ease(float t)
+{
+    if (t <= 0.0f) {
+        return 0.0f;
+    }
+    if (t >= 1.0f) {
+        return 1.0f;
+    }
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void chao_start(int phase)
+{
+    s_chao_phase = phase;
+    s_chao_x0 = (float)(int)s_chao_x;
+    s_chao_travel = 0;
+    s_chao_i = 0;
+    s_chao_accum = 0;
+}
+
+static void chao_begin_leave(float speed)
+{
+    /* Above 80 km/h the Chao falls behind off the left, still facing right. */
+    if (speed >= SPEED_FAST) {
+        s_chao_exit = -1;
+    } else {
+        s_chao_exit = 1;
+    }
+    s_chao_face = 1;
+    chao_start(CHAO_LEAVE);
+}
+
+static void chao_step_frame(int dt_ms)
+{
+    s_chao_accum += dt_ms;
+    if (s_chao_accum < CHAO_FRAME_MS) {
+        return;
+    }
+    s_chao_accum -= CHAO_FRAME_MS;
+    if (s_chao_accum > CHAO_FRAME_MS) {
+        s_chao_accum = CHAO_FRAME_MS;
+    }
+    s_chao_i = (s_chao_i + 1) & 1;
+}
+
+static void chao_bob(int dt_ms)
+{
+    int amp = CHAO_BOB_JOIN;
+    int period = CHAO_BOB_PERIOD_MS;
+    float ang;
+    float ang2;
+    float dy;
+    if (s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD) {
+        amp = CHAO_BOB_HOVER;
+    }
+    s_chao_bob_p += dt_ms;
+    if (period < 1) {
+        period = 1;
+    }
+    if (s_chao_bob_p >= period * 4) {
+        s_chao_bob_p -= period * 4;
+    }
+    ang = (float)(s_chao_bob_p % period) * 6.28318530718f / (float)period;
+    ang2 = (float)((s_chao_bob_p / 2) % period) * 6.28318530718f / (float)period;
+    dy = sinf(ang) * (float)amp + sinf(ang2 + 1.3f) * ((float)amp * 0.35f);
+    if (dy > (float)amp) {
+        dy = (float)amp;
+    } else if (dy < (float)-amp) {
+        dy = (float)-amp;
+    }
+    s_chao_y = (float)CHAO_HEAD_Y + dy;
+}
+
+static int chao_drastic(float speed, int dt_ms)
+{
+    float delta;
+    if (!s_chao_spd_ok) {
+        s_chao_spd = speed;
+        s_chao_spd_age = 0;
+        s_chao_spd_ok = 1;
+        return 0;
+    }
+    s_chao_spd_age += dt_ms;
+    delta = speed - s_chao_spd;
+    if (delta < 0.0f) {
+        delta = -delta;
+    }
+    if (delta >= CHAO_DRASTIC_KMH && s_chao_spd_age <= CHAO_DRASTIC_MS) {
+        s_chao_spd = speed;
+        s_chao_spd_age = 0;
+        return 1;
+    }
+    if (s_chao_spd_age >= CHAO_DRASTIC_MS) {
+        s_chao_spd = speed;
+        s_chao_spd_age = 0;
+    }
+    return 0;
+}
+
+static void chao_follow(int dt_ms)
+{
+    int limit;
+    float t;
+    float x_from;
+    float x_to;
+    s_chao_side_t += dt_ms;
+    if (s_chao_side_phase == CHAO_HOLD) {
+        s_chao_x = s_chao_side == 0 ? (float)CHAO_LEFT_X : (float)CHAO_RIGHT_X;
+        if (s_chao_side_t >= CHAO_SIDE_HOLD_MS) {
+            s_chao_side_from = s_chao_side;
+            s_chao_side_to = s_chao_side ? 0 : 1;
+            s_chao_side_phase = CHAO_MOVE;
+            s_chao_side_t = 0;
+            s_chao_x0 = (float)(int)s_chao_x;
+        }
+        return;
+    }
+    limit = CHAO_SIDE_MS;
+    if (limit < 1) {
+        limit = 1;
+    }
+    t = chao_ease((float)s_chao_side_t / (float)limit);
+    x_from = s_chao_side_from == 0 ? (float)CHAO_LEFT_X : (float)CHAO_RIGHT_X;
+    x_to = s_chao_side_to == 0 ? (float)CHAO_LEFT_X : (float)CHAO_RIGHT_X;
+    s_chao_x = x_from + (x_to - x_from) * t;
+    s_chao_face = x_to >= x_from ? 1 : 0;
+    if (s_chao_side_t >= limit) {
+        s_chao_side = s_chao_side_to;
+        s_chao_side_phase = CHAO_HOLD;
+        s_chao_side_t = 0;
+        s_chao_x = x_to;
+    }
+}
+
+static void chao_step(float speed, int dt_ms)
+{
+    int cruise;
+    int leave;
+    int limit;
+    float t;
+    float dest;
+    if (s_n_chao[0] < 1) {
+        return;
+    }
+    cruise = speed >= 1.0f && speed < SPEED_FAST;
+    if (s_chao_phase == CHAO_OFF) {
+        if (!cruise) {
+            chao_drastic(speed, dt_ms);
+            return;
+        }
+        if (s_chao_joined) {
+            s_chao_type = (s_chao_type + 1) % CHAO_TYPES;
+        } else {
+            s_chao_type = 0;
+            s_chao_joined = 1;
+        }
+        s_chao_x = (float)CHAO_OFF_LEFT;
+        s_chao_dwell = 0;
+        s_chao_side = 0;
+        s_chao_side_phase = CHAO_HOLD;
+        s_chao_side_t = 0;
+        s_chao_face = 1;
+        chao_start(CHAO_JOIN);
+    }
+    if (s_chao_phase == CHAO_OFF) {
+        return;
+    }
+    leave = speed >= SPEED_FAST || chao_drastic(speed, dt_ms);
+    if (s_chao_phase == CHAO_FOLLOW) {
+        s_chao_dwell += dt_ms;
+        if (leave || s_chao_dwell >= CHAO_DWELL_MS) {
+            chao_begin_leave(speed);
+            chao_bob(dt_ms);
+            return;
+        }
+        chao_follow(dt_ms);
+        chao_step_frame(dt_ms);
+        chao_bob(dt_ms);
+        return;
+    }
+    if (s_chao_phase == CHAO_JOIN && leave) {
+        chao_begin_leave(speed);
+        chao_bob(dt_ms);
+        return;
+    }
+    limit = s_chao_phase == CHAO_JOIN ? CHAO_JOIN_MS : CHAO_LEAVE_MS;
+    s_chao_travel += dt_ms;
+    if (s_chao_travel > limit) {
+        s_chao_travel = limit;
+    }
+    t = chao_ease((float)s_chao_travel / (float)(limit > 0 ? limit : 1));
+    if (s_chao_phase == CHAO_JOIN) {
+        dest = (float)CHAO_LEFT_X;
+        s_chao_face = 1;
+    } else if (s_chao_exit < 0) {
+        dest = (float)CHAO_OFF_LEFT;
+        s_chao_face = 1;
+    } else {
+        dest = (float)CHAO_OFF_RIGHT;
+        s_chao_face = 1;
+    }
+    s_chao_x = s_chao_x0 + (dest - s_chao_x0) * t;
+    if (t >= 1.0f) {
+        if (s_chao_phase == CHAO_JOIN) {
+            s_chao_phase = CHAO_FOLLOW;
+            s_chao_x = (float)CHAO_LEFT_X;
+            s_chao_side = 0;
+            s_chao_side_phase = CHAO_HOLD;
+            s_chao_side_t = 0;
+            s_chao_dwell = 0;
+            s_chao_i = 0;
+            s_chao_accum = 0;
+            s_chao_face = 1;
+        } else {
+            s_chao_phase = CHAO_OFF;
+        }
+        chao_bob(dt_ms);
+        return;
+    }
+    chao_step_frame(dt_ms);
+    chao_bob(dt_ms);
+}
+
+static void chao_draw(uint8_t *frame)
+{
+    const pix_frame_t *fr;
+    int idx;
+    int x;
+    int y;
+    if (s_chao_phase == CHAO_OFF || s_chao_type < 0 || s_chao_type >= CHAO_TYPES) {
+        return;
+    }
+    if (s_n_chao[s_chao_type] < 1) {
+        return;
+    }
+    if (s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD) {
+        idx = 2 + (s_chao_i & 1);
+    } else {
+        idx = s_chao_i & 1;
+    }
+    if (idx >= s_n_chao[s_chao_type]) {
+        return;
+    }
+    fr = named(k_chao_name[s_chao_type], idx);
+    x = (int)s_chao_x;
+    y = (int)s_chao_y;
+    if (s_chao_face) {
+        pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+    } else {
+        pix_blit_mirror(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+    }
+}
+
 void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
                 int boost, uint32_t step, float dt_s)
 {
@@ -642,6 +965,7 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
         dt_s = 0.05f;
     }
     int dt_ms = (int)(dt_s * 1000.0f + 0.5f);
+    chao_step(spd_kmh, dt_ms);
     /* Atom rate is 0.08 source px per 66 ms, times 5 so the world matches
        the zoom. The 0.05 s cap and the 0.25 / 0.60 / 1.0 parallax stay. */
     s_scroll += spd_kmh * (0.08f * (1000.0f / 66.0f) * 5.0f) * dt_s;
@@ -706,6 +1030,7 @@ void scene_draw(uint8_t *frame, int rpm, float spd_kmh, int tps, int clt,
     }
     pix_blit(frame, SCENE_W, SCENE_H, named(tag_prefix(s_tag), s_anim_i),
              FEET_X, FEET_Y, 1, SCENE_H, 1);
+    chao_draw(frame);
 
     blit_add_fx(frame, "fx_aura", s_aura_i, AURA_X, AURA_Y);
     blit_add_fx(frame, "fx_boot", s_sw_i, BOOT_X, BOOT_Y);

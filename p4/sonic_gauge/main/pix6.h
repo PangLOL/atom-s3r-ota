@@ -23,6 +23,11 @@ int pix_count(void);
 void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
               int dest_x, int dest_y, int use_origin, int clip_b, int skip0);
 
+/* Same placement as pix_blit. The sprite box stays put and the columns
+   are mirrored, so a right-facing sheet can travel left. */
+void pix_blit_mirror(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+                     int dest_x, int dest_y, int use_origin, int clip_b, int skip0);
+
 /* Same placement as pix_blit. Index 0 is skipped. Every other pixel is a
    saturating RGB565 add onto the framebuffer. */
 void pix_blit_add(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,

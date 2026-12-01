@@ -111,8 +111,9 @@ const pix_frame_t *pix_find(const char *name)
     return 0;
 }
 
-void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
-              int dest_x, int dest_y, int use_origin, int clip_b, int skip0)
+static void blit_indexed(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+                         int dest_x, int dest_y, int use_origin, int clip_b, int skip0,
+                         int mirror)
 {
     if (dst == 0 || fr == 0 || fr->w < 1 || fr->h < 1 || dw < 1 || dh < 1) {
         return;
@@ -133,11 +134,12 @@ void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
         }
         const uint8_t *row = fr->idx + (size_t)y * (size_t)fr->w;
         for (int x = 0; x < fr->w; x++) {
+            int sx = mirror ? (fr->w - 1 - x) : x;
             int dx = x0 + x;
             if (dx < 0 || dx >= dw) {
                 continue;
             }
-            int idx = row[x];
+            int idx = row[sx];
             if (idx == 0 && skip0) {
                 continue;
             }
@@ -151,6 +153,18 @@ void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
             out[1] = (uint8_t)(c >> 8);
         }
     }
+}
+
+void pix_blit(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+              int dest_x, int dest_y, int use_origin, int clip_b, int skip0)
+{
+    blit_indexed(dst, dw, dh, fr, dest_x, dest_y, use_origin, clip_b, skip0, 0);
+}
+
+void pix_blit_mirror(uint8_t *dst, int dw, int dh, const pix_frame_t *fr,
+                     int dest_x, int dest_y, int use_origin, int clip_b, int skip0)
+{
+    blit_indexed(dst, dw, dh, fr, dest_x, dest_y, use_origin, clip_b, skip0, 1);
 }
 
 static uint16_t add565(uint16_t dst, uint16_t src)
