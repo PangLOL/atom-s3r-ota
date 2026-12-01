@@ -7,6 +7,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "gh_blit.h"
 #include "pix6.h"
 
@@ -75,6 +76,10 @@ static const char *TAG = "scene";
 #define CHAO_SIDE_HOLD_MS 4500
 #define CHAO_SIDE_MS 1400
 #define CHAO_DWELL_MS (5 * 60 * 1000)
+/* Empty stretch between companions. Atom joins the next one immediately;
+   this pause is never zero. Uniform over the closed range, in ms. */
+#define CHAO_GAP_MIN_MS 6000
+#define CHAO_GAP_MAX_MS 15000
 #define CHAO_DRASTIC_KMH 30.0f
 #define CHAO_DRASTIC_MS 500
 #define CHAO_BOB_JOIN 3
@@ -164,6 +169,9 @@ static int s_chao_spd_age;
 static int s_chao_exit = 1;
 /* Under 1 km/h stays off until the live face, so boot does not gain a Chao. */
 static int s_chao_live;
+/* Milliseconds still to wait before the next join. 0 means a join is allowed. */
+static int s_chao_wait;
+static uint32_t s_chao_rng;
 
 static int s_tag = TAG_IDLE;
 static int s_anim_i;
@@ -690,9 +698,56 @@ static void collect_rings(int scroll)
     s_ring_got |= gained;
 }
 
+static uint32_t chao_rnd(void)
+{
+    uint32_t x = s_chao_rng;
+    if (x == 0) {
+        x = (uint32_t)esp_timer_get_time() | 1u;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if (x == 0) {
+        x = 0xA5A5A5A5u;
+    }
+    s_chao_rng = x;
+    return x;
+}
+
+static void chao_arm_gap(void)
+{
+    uint32_t span = (uint32_t)(CHAO_GAP_MAX_MS - CHAO_GAP_MIN_MS + 1);
+    s_chao_wait = CHAO_GAP_MIN_MS + (int)(chao_rnd() % span);
+}
+
+/* Uniform among types that have all four frames, skipping the one that
+   just left. The first visit may be any of the five. */
+static int chao_pick_type(void)
+{
+    int avail[CHAO_TYPES];
+    int n = 0;
+    int i;
+    for (i = 0; i < CHAO_TYPES; i++) {
+        if (s_n_chao[i] < 4) {
+            continue;
+        }
+        if (s_chao_joined && i == s_chao_type) {
+            continue;
+        }
+        avail[n++] = i;
+    }
+    if (n < 1) {
+        return s_chao_type;
+    }
+    return avail[chao_rnd() % (uint32_t)n];
+}
+
 void scene_chao_live(void)
 {
     s_chao_live = 1;
+    if (s_chao_phase == CHAO_OFF && s_chao_wait <= 0) {
+        chao_arm_gap();
+    }
 }
 
 static float chao_ease(float t)
@@ -845,16 +900,18 @@ static void chao_step(float speed, int dt_ms)
         cruise = 0;
     }
     if (s_chao_phase == CHAO_OFF) {
-        if (!cruise) {
+        if (s_chao_wait > 0) {
+            s_chao_wait -= dt_ms;
+            if (s_chao_wait < 0) {
+                s_chao_wait = 0;
+            }
+        }
+        if (s_chao_wait > 0 || !cruise) {
             chao_drastic(speed, dt_ms);
             return;
         }
-        if (s_chao_joined) {
-            s_chao_type = (s_chao_type + 1) % CHAO_TYPES;
-        } else {
-            s_chao_type = 0;
-            s_chao_joined = 1;
-        }
+        s_chao_type = chao_pick_type();
+        s_chao_joined = 1;
         s_chao_x = (float)CHAO_OFF_LEFT;
         s_chao_dwell = 0;
         s_chao_side = 0;
@@ -914,6 +971,7 @@ static void chao_step(float speed, int dt_ms)
             s_chao_face = 1;
         } else {
             s_chao_phase = CHAO_OFF;
+            chao_arm_gap();
         }
         chao_bob(dt_ms);
         return;
@@ -934,10 +992,14 @@ static void chao_draw(uint8_t *frame)
     if (s_n_chao[s_chao_type] < 1) {
         return;
     }
+    /* Packed sheets: 0 and 1 are the front hover pair, 2 and 3 the side
+       chase pair facing right. Mirror the chase pair only while it
+       travels left. The exit off the left keeps face = 1, so it is not
+       mirrored. Hover frames stay unmirrored. */
     if (s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD) {
-        idx = 2 + (s_chao_i & 1);
-    } else {
         idx = s_chao_i & 1;
+    } else {
+        idx = 2 + (s_chao_i & 1);
     }
     if (idx >= s_n_chao[s_chao_type]) {
         return;
@@ -945,7 +1007,7 @@ static void chao_draw(uint8_t *frame)
     fr = named(k_chao_name[s_chao_type], idx);
     x = (int)s_chao_x;
     y = (int)s_chao_y;
-    if (s_chao_face) {
+    if (s_chao_face || idx < 2) {
         pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
     } else {
         pix_blit_mirror(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
