@@ -7504,6 +7504,9 @@ class Sprite:
                     self._emit_place(out, key, x0, y0, fr.w, fr.h, fr, 0, "rings")
                 si += 1
         frames = self._cycle_frames(self.anim_tag)
+        if not frames:
+            # A bad tag must not present scenery with the character omitted.
+            frames = self._cycle_frames("idle")
         if frames:
             fr = frames[self.anim_i % len(frames)]
             x0 = int(SONIC_FEET_DEST_X - fr.origin_x)
@@ -8328,13 +8331,24 @@ class Sprite:
         return times
 
     def _present_copy(self, src):
-        """Hand the playfield to the push. The driver blocks until SPI is done.
+        """Copy the finished frame and hand the copy to the panel.
 
-        A 26 KB copy was ~2.3 ms on every cruise frame and still left the
-        next compose waiting, because drawRawBuf does not return early.
-        The next compose overwrites this buffer only after that return.
+        Compose writes scenery over the whole window before Sonic is
+        stamped. Pushing that same buffer lets the transfer read it
+        again while the next compose has already erased Sonic: the panel
+        keeps scenery with no character, and a driver that faults on the
+        overlap does not return before the 30 s watchdog. present_buf is
+        the stable image. A size mismatch pushes the live buffer.
         """
-        return src
+        if src is None:
+            return src
+        dst = self.present_buf
+        if dst is None or len(dst) != len(src):
+            return src
+        _phase("copy")
+        _feed_wdt()
+        dst[:] = src
+        return dst
 
     def _draw_native_frame(self, lcd, amount, fault=False):
         """Compose, stamp, and push through C. False falls back to Python."""
