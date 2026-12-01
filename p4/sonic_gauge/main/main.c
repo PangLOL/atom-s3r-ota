@@ -489,6 +489,7 @@ void app_main(void)
     } else if (splash) {
         splash_stop(0);
     }
+    scene_chao_live();
 
     while (1) {
         radio_sample_t sample;

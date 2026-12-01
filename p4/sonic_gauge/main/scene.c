@@ -58,7 +58,8 @@ static const char *TAG = "scene";
 #define SPEED_SLOW 40.0f
 #define SPEED_FAST 80.0f
 /* Atom feet (35, 91) sit at FEET_X/FEET_Y. Chao anchors move with him.
-   Cruise is 1–80 km/h. Past 80 he leaves off the left, still facing right. */
+   He can join from 0 through just under 80 km/h, parked included.
+   At 80 and above he leaves off the left, still facing right. */
 #define CHAO_DX (FEET_X - 35)
 #define CHAO_DY (FEET_Y - 91)
 #define CHAO_LEFT_X (18 + CHAO_DX)
@@ -160,6 +161,8 @@ static float s_chao_spd;
 static int s_chao_spd_ok;
 static int s_chao_spd_age;
 static int s_chao_exit = 1;
+/* Under 1 km/h stays off until the live face, so boot does not gain a Chao. */
+static int s_chao_live;
 
 static int s_tag = TAG_IDLE;
 static int s_anim_i;
@@ -693,6 +696,11 @@ static void collect_rings(int scroll)
     s_ring_got |= gained;
 }
 
+void scene_chao_live(void)
+{
+    s_chao_live = 1;
+}
+
 static float chao_ease(float t)
 {
     if (t <= 0.0f) {
@@ -837,7 +845,11 @@ static void chao_step(float speed, int dt_ms)
     if (s_n_chao[0] < 1) {
         return;
     }
-    cruise = speed >= 1.0f && speed < SPEED_FAST;
+    /* 0–80 km/h, parked included. Below 1 km/h waits until the live face. */
+    cruise = speed < SPEED_FAST;
+    if (!s_chao_live && speed < 1.0f) {
+        cruise = 0;
+    }
     if (s_chao_phase == CHAO_OFF) {
         if (!cruise) {
             chao_drastic(speed, dt_ms);
