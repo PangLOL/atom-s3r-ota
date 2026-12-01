@@ -31,7 +31,9 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/jpeg_decode.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_mipi_dsi.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
@@ -65,6 +67,10 @@ static volatile int s_stop;
 static SemaphoreHandle_t s_done;
 static TaskHandle_t s_task;
 static int s_last = -2;
+/* DPI restarts the scan of cur_fb_index when a refresh finishes. Copying the
+   next JPEG into a buffer before that restart has left it is a torn frame. */
+static uint32_t s_vsync_gen;
+static uint32_t s_flip_gen;
 
 static void wait_until(int64_t deadline)
 {
@@ -162,7 +168,9 @@ static int pick(int64_t elapsed)
     return idx;
 }
 
-static int decode_to(int slot, uint16_t *dest)
+/* Decode one JPEG into the offscreen RGB565 buffer. The panel buffers are
+   not written here. slot -1 is the still. */
+static int decode_jpeg(int slot)
 {
     jpeg_decode_cfg_t cfg;
     uint32_t got = 0;
@@ -172,7 +180,7 @@ static int decode_to(int slot, uint16_t *dest)
     } else {
         slot_u = (unsigned)slot + 1u;
     }
-    if (slot_u >= s_count || dest == 0 || s_dec == 0) {
+    if (slot_u >= s_count || s_dec == 0 || s_rgb == 0) {
         return 0;
     }
     if (esp_partition_read(s_part, s_off[slot_u], s_jpeg, s_len[slot_u]) != ESP_OK) {
@@ -187,11 +195,7 @@ static int decode_to(int slot, uint16_t *dest)
         ESP_LOGE(TAG, "jpeg slot %d", slot);
         return 0;
     }
-    if (got < PIXELS * sizeof(uint16_t)) {
-        return 0;
-    }
-    memcpy(dest, s_rgb, PIXELS * sizeof(uint16_t));
-    return 1;
+    return got >= PIXELS * sizeof(uint16_t);
 }
 
 static void present(uint16_t *fb)
@@ -202,6 +206,78 @@ static void present(uint16_t *fb)
     esp_lcd_panel_draw_bitmap(s_panel, 0, 0, SPLASH_W, SPLASH_W, fb);
 }
 
+static bool IRAM_ATTR splash_on_refresh(esp_lcd_panel_handle_t panel,
+                                        esp_lcd_dpi_panel_event_data_t *edata, void *user_ctx)
+{
+    (void)panel;
+    (void)edata;
+    (void)user_ctx;
+    __atomic_fetch_add(&s_vsync_gen, 1, __ATOMIC_RELEASE);
+    return false;
+}
+
+static uint32_t vsync_now(void)
+{
+    return __atomic_load_n(&s_vsync_gen, __ATOMIC_ACQUIRE);
+}
+
+static void hook_vsync(int on)
+{
+    esp_lcd_dpi_panel_event_callbacks_t cbs;
+    if (s_panel == 0) {
+        return;
+    }
+    memset(&cbs, 0, sizeof(cbs));
+    if (on) {
+        cbs.on_refresh_done = splash_on_refresh;
+    }
+    if (esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL) == ESP_OK && on) {
+        ESP_LOGI(TAG, "refresh hook");
+    }
+}
+
+/* Block until a refresh has started since the last flip. That refresh is
+   scanning the buffer on screen, so the other one is idle. 50 ms covers a
+   20 Hz panel if the callback never arrives. */
+static void wait_scan_settled(void)
+{
+    uint32_t seen = s_flip_gen;
+    int64_t deadline = esp_timer_get_time() + 50000;
+    while (!s_stop && vsync_now() == seen) {
+        if (esp_timer_get_time() >= deadline) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
+/* Copy the decoded frame into the idle panel buffer and hand it to the DPI
+   scan. The buffer now on screen is not written. */
+static int publish(void)
+{
+    int back;
+    if (s_rgb == 0) {
+        return 0;
+    }
+    back = s_which ^ 1;
+    if (s_fb[back] == 0) {
+        back = s_which;
+        if (s_fb[back] == 0) {
+            return 0;
+        }
+    } else {
+        wait_scan_settled();
+        if (s_stop) {
+            return 0;
+        }
+    }
+    memcpy(s_fb[back], s_rgb, PIXELS * sizeof(uint16_t));
+    present(s_fb[back]);
+    s_which = back;
+    s_flip_gen = vsync_now();
+    return 1;
+}
+
 static void splash_task(void *arg)
 {
     int64_t next;
@@ -210,14 +286,11 @@ static void splash_task(void *arg)
     while (!s_stop) {
         int64_t now = esp_timer_get_time();
         int idx = pick(now - s_t0);
-        int shown = s_which;
-        int back = shown ^ 1;
-        if (idx != s_last && s_fb[back] != 0 && decode_to(idx, s_fb[back])) {
-            present(s_fb[back]);
-            s_which = back;
+        if (idx != s_last && decode_jpeg(idx) && publish()) {
             s_last = idx;
         }
         next += FRAME_US;
+        now = esp_timer_get_time();
         if (next < now) {
             next = now + FRAME_US;
         }
@@ -278,11 +351,11 @@ int splash_open(esp_lcd_panel_handle_t panel, uint16_t *fb0, uint16_t *fb1)
         ESP_LOGE(TAG, "splash buffers");
         return 0;
     }
-    if (!decode_to(-1, fb0)) {
+    hook_vsync(1);
+    if (!decode_jpeg(-1) || !publish()) {
+        hook_vsync(0);
         return 0;
     }
-    present(fb0);
-    s_which = 0;
     s_last = -1;
     s_t0 = esp_timer_get_time();
     s_have = 1;
@@ -313,6 +386,7 @@ void splash_stop(uint16_t *dst)
         xSemaphoreTake(s_done, pdMS_TO_TICKS(500));
         s_task = 0;
     }
+    hook_vsync(0);
     if (dst != 0 && s_fb[s_which] != 0) {
         memcpy(dst, s_fb[s_which], PIXELS * sizeof(uint16_t));
     }
