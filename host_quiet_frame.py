@@ -1137,6 +1137,7 @@ def main():
     begin_src = inspect.getsource(fw._begin_keep_splash)
     assert "clear_display" in begin_src and "False" in begin_src
     main_src = inspect.getsource(fw.main)
+    assert main_src.index("_install_cdc_guard") < main_src.index("_begin_keep_splash")
     assert main_src.index("_begin_keep_splash") < main_src.index("_show_boot_splash")
     assert main_src.index("_show_boot_splash") < main_src.index("try_load_pixidx")
     assert main_src.index("try_load_pixidx") < main_src.index("Dashboard(")
@@ -1416,11 +1417,91 @@ def main():
         return 0
 
     _gc.collect = _count_collect
+    enabled = {"n": 0}
+    saved_enable = getattr(_gc, "enable", None)
+
+    def _no_enable():
+        enabled["n"] += 1
+
+    _gc.enable = _no_enable
     try:
+        assert "enable" not in inspect.getsource(fw._gc_make_room)
         assert fw._gc_make_room() is True
         assert _gc_calls["n"] >= 1
+        assert enabled["n"] == 0
+        # A hole that shows up only after a few slices must keep collection
+        # off. The old probe turned it on and finished the cycle in one stall.
+        holes = {"n": 0}
+        saved_hole = fw._gc_hole
+
+        def _hole():
+            holes["n"] += 1
+            return holes["n"] >= 3
+
+        fw._gc_hole = _hole
+        try:
+            before = _gc_calls["n"]
+            assert fw._gc_make_room() is True
+            assert holes["n"] >= 3
+            assert _gc_calls["n"] > before
+            assert enabled["n"] == 0
+        finally:
+            fw._gc_hole = saved_hole
     finally:
         _gc.collect = _saved_collect
+        if saved_enable is None:
+            try:
+                del _gc.enable
+            except Exception:
+                pass
+        else:
+            _gc.enable = saved_enable
+
+    class _Cdc(object):
+        def __init__(self):
+            self.buf = ""
+            self.ready = False
+            self.limit = None
+
+        def write(self, data):
+            if self.limit is not None and len(self.buf) >= self.limit:
+                raise AssertionError("wrote past the poll")
+            self.buf += data
+            return len(data)
+
+        def flush(self):
+            return None
+
+        def ioctl(self, cmd, flags):
+            if cmd == 3 and self.ready:
+                if self.limit is not None and len(self.buf) >= self.limit:
+                    return 0
+                return 4
+            return 0
+
+    cdc = _Cdc()
+    saved_out = sys.stdout
+    try:
+        sys.stdout = cdc
+        fw._STDOUT_SINK = None
+        fw._STDOUT_POLL = 0
+        # Zero before any writable poll used to fail open and block in CDC.
+        assert fw._stdout_can_write() is False
+        assert cdc.buf == ""
+        fw._install_cdc_guard()
+        print("hidden")
+        assert cdc.buf == ""
+        cdc.ready = True
+        print("yo")
+        assert cdc.buf == "yo\n"
+        cdc.buf = ""
+        cdc.limit = 2
+        print("abcd")
+        assert cdc.buf == "ab"
+    finally:
+        sys.stdout = saved_out
+        fw._STDOUT_SINK = None
+        fw._STDOUT_POLL = 0
     assert fw.FLASH_PREAMBLE == b"ATOMFLASH\n"
     assert fw.FLASH_ACK == "flash-quiet"
     assert fw._SERIAL_QUIET is False

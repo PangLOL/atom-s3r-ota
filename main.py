@@ -26,9 +26,12 @@ the full-screen clear and the second canvas flush are skipped: gauges
 repaint y 103-127 themselves. The every-two-seconds line keeps the V14
 fields and adds hud, sonic, rings, shift, and full. total stays
 compose+stamp+push so it compares with V12 and V14. If the USB CDC cannot
-take the line, the print is skipped and the counters stay, so a host that
-is not reading cannot stall the loop. The face button (BtnA / Btn /
-BtnPWR only) is polled through compose, blits, flushes, and OTA checks.
+take the next byte, the print is skipped and the counters stay. A poll
+that means one free byte is not room for a whole line: the rest of that
+write blocks in the CDC buffer, Windows surprise-removes the device, and
+the watchdog is not fed while the write waits. A missing poll skips the
+line too. The face button (BtnA / Btn / BtnPWR only) is polled through
+compose, blits, flushes, and OTA checks.
 The OTA client stays, on its existing schedule; its HTTP fetch cannot
 block forever. A machine.WDT is armed after the first heavy alloc, fed
 from the loop, and not used as a routine reboot. This file is version 15.
@@ -125,7 +128,10 @@ FRAME_MIN_MS = 16
 # is one slice of about GC_SLICE_US and then returns. Later bytecode and
 # the ESP32 event poll continue that same cycle, at least 12 ms apart.
 # An allocation that finds no free block, or this threshold, finishes
-# the rest of the cycle inside the call. That finish is a full stall.
+# the rest of the cycle inside the call. That finish is a full stall:
+# the watchdog is not fed, the last frame holds, and the task watchdog
+# reboots into the splash. The minute room-maker must not re-enable
+# automatic collection to force it. It slices and feeds instead.
 GC_AUTO_BYTES = 3072 * 1024
 # After the present, one slice runs only when the 33 ms frame still has
 # this much leftover. The margin covers the call and a slice that runs
@@ -136,6 +142,11 @@ GC_SLICE_MARGIN_US = 2000
 # Longer than one slice: the call finished a cycle (threshold or no
 # free block). Logged without reading the heap.
 GC_SLICE_STALL_US = 20000
+# Burst used when the per-frame slices have not left a 16-byte hole.
+# Each step is one explicit slice with a watchdog feed. 24 slices at
+# about 3 ms is a long sweep and still far under the shortest watchdog.
+GC_ROOM_SLICES = 24
+GC_ROOM_BUDGET_US = 150000
 # A full 128x103 RGB565 push is about 26 KB. 800 ms is well past a slow
 # SPI transfer and still shorter than the 30 s watchdog. The driver call
 # itself has no timeout; this bound is the one the handoff waits on.
@@ -1297,9 +1308,11 @@ def _call_panel(fn):
     """Run one driver call on this thread. Record how long it took.
 
     The call is not preempted: a C transfer that never returns cannot be
-    cut short from Python. PUSH_TIMEOUT_MS is the point at which a finished
-    call is reported as slow, and the budget the next method is still
-    allowed to use. The edge latch is armed only around fn itself.
+    cut short from Python, and the watchdog cannot be fed until it
+    returns. The feed on the way in starts that window at the call.
+    PUSH_TIMEOUT_MS is the point at which a finished call is reported as
+    slow, and the budget the next method is still allowed to use. The
+    edge latch is armed only around fn itself.
     """
     global _PANEL_ERR, _PANEL_MS, _PANEL_US, _PANEL_BEFORE, _PANEL_LO
     before = _PANEL_IDLE
@@ -1312,6 +1325,7 @@ def _call_panel(fn):
             _edge_prepare(mem)
         else:
             _BUS["edges"] = (-1, -1, -1)
+    _feed_wdt()
     try:
         t_ms = time.ticks_ms()
     except Exception:
@@ -1343,6 +1357,7 @@ def _call_panel(fn):
     _PANEL_US = raw_us
     _PANEL_BEFORE = before
     _PANEL_LO = lo
+    _feed_wdt()
 
 
 # Reused across pushes. A new tuple here would be garbage every present.
@@ -1379,6 +1394,7 @@ def _push_strips(lcd, window, vw, th, how):
     raw = _strip_buf(step * vw * 2)
     y = 0
     while y < th:
+        _feed_wdt()
         h = th - y
         if h > step:
             h = step
@@ -2095,7 +2111,11 @@ _SCENERY_KIND = None
 _blit_stamp_viper = None
 _blit_stamp_clip_viper = None
 # 0 unknown, 1 poll has reported writable, 2 this port has no poll.
+# State 2 skips the write. A port that cannot prove room must not print:
+# the old fail-open wrote anyway and blocked in the USB CDC buffer.
 _STDOUT_POLL = 0
+# Real stream under the non-blocking guard. None until main() installs it.
+_STDOUT_SINK = None
 # Flash quiet. tools/flash_com6.py writes FLASH_PREAMBLE between frames.
 # The loop answers FLASH_ACK once, then drops every later print so raw
 # REPL paste is not mixed with timing, brk, pause, or auto-sweep lines.
@@ -2108,14 +2128,15 @@ _FLASH_POLL_DEAD = False
 
 
 def _stdout_can_write():
-    """True when a short print should not block on a full USB CDC buffer.
+    """True when at least one byte can enter the USB CDC buffer.
 
     MicroPython's stream poll is ioctl(3, 4): MP_STREAM_POLL / POLL_WR.
-    A missing ioctl keeps the V14 print. A zero result is trusted only
-    after one poll has come back writable, so a port that always returns
-    0 still prints. Counters stay put when this returns False.
+    That bit means one free byte, not a whole line. A missing ioctl, an
+    error, or a zero before any writable poll used to print anyway. The
+    write then blocked in the CDC buffer: Windows logged the device
+    missing on the bus, and the watchdog was not fed. Those cases skip.
+    Counters stay put when this returns False.
     """
-    global _STDOUT_POLL
     _brk_enter("cdc")
     try:
         return _stdout_can_write_body()
@@ -2123,37 +2144,119 @@ def _stdout_can_write():
         _brk_exit()
 
 
+def _stdout_stream():
+    """Stream the poll and the guard write against. Not the guard itself."""
+    sink = _STDOUT_SINK
+    if sink is not None:
+        return sink
+    return sys.stdout
+
+
 def _stdout_can_write_body():
     global _STDOUT_POLL
     if _SERIAL_QUIET:
         return False
     if _STDOUT_POLL == 2:
-        return True
+        return False
     try:
-        import sys
-        out = sys.stdout
+        out = _stdout_stream()
         ioctl = getattr(out, "ioctl", None)
         if ioctl is None:
             buf = getattr(out, "buffer", None)
             ioctl = getattr(buf, "ioctl", None) if buf is not None else None
         if ioctl is None:
             _STDOUT_POLL = 2
-            return True
+            return False
         got = ioctl(3, 4)
     except Exception:
-        _STDOUT_POLL = 2
-        return True
+        return False
     ready = False
     try:
         if got is not None and (int(got) & 4) != 0:
             ready = True
     except Exception:
-        _STDOUT_POLL = 2
-        return True
+        return False
     if ready:
         _STDOUT_POLL = 1
         return True
-    if _STDOUT_POLL == 1:
+    return False
+
+
+class _CdcGuard(object):
+    """stdout that never blocks the loop on a full USB CDC buffer.
+
+    print() hands over the whole line. A writable poll only promises one
+    byte, so each byte is polled again. Bytes that will not fit are
+    dropped. write() still returns the full length so print() does not
+    retry or raise. The flash ack does not use this path.
+    """
+
+    _cdc_guard = True
+
+    def write(self, data):
+        if not data:
+            return 0
+        n = len(data)
+        if _SERIAL_QUIET:
+            return n
+        sink = _STDOUT_SINK
+        if sink is None:
+            return n
+        i = 0
+        fed = 0
+        while i < n:
+            if not _stdout_can_write_body():
+                break
+            piece = data[i:i + 1]
+            try:
+                wrote = sink.write(piece)
+            except Exception:
+                break
+            if isinstance(wrote, int) and wrote <= 0:
+                break
+            step = wrote if isinstance(wrote, int) and wrote > 0 else 1
+            if step > n - i:
+                step = n - i
+            i += step
+            fed += step
+            if fed >= 32:
+                _feed_wdt()
+                fed = 0
+        if i:
+            _feed_wdt()
+        return n
+
+    def flush(self):
+        return None
+
+
+def _install_cdc_guard():
+    """Send later prints through _CdcGuard. One install, at the start of main."""
+    global _STDOUT_SINK, _STDOUT_POLL
+    cur = sys.stdout
+    if getattr(cur, "_cdc_guard", False):
+        return
+    _STDOUT_SINK = cur
+    _STDOUT_POLL = 0
+    try:
+        sys.stdout = _CdcGuard()
+    except Exception:
+        _STDOUT_SINK = None
+
+
+def _cdc_write_raw(text):
+    """One write to the real stream. The flash tool is reading, so this may block."""
+    sink = _STDOUT_SINK
+    if sink is None:
+        sink = sys.stdout
+        if getattr(sink, "_cdc_guard", False):
+            return False
+    try:
+        sink.write(text)
+        flush = getattr(sink, "flush", None)
+        if flush is not None:
+            flush()
+    except Exception:
         return False
     return True
 
@@ -2163,7 +2266,9 @@ def _enter_flash_quiet():
     global _SERIAL_QUIET
     if _SERIAL_QUIET:
         return
-    print(FLASH_ACK)
+    # Straight to the sink. The guard would drop the ack when the poll
+    # cannot prove room, and the flash tool waits for this line.
+    _cdc_write_raw(FLASH_ACK + "\n")
     _SERIAL_QUIET = True
     try:
         import sys
@@ -3438,11 +3543,17 @@ def _install_pause_gc():
             # returns before the sweep has freed anything. A short call
             # is one slice and is not logged. A long call finished the
             # cycle; the line records the time and not a heap sample.
+            # Feed on both sides. A slice returns in a few milliseconds.
+            # The stall that used to outlast the watchdog was the
+            # allocator finishing the cycle with automatic collection on,
+            # which does not go through this wrapper.
+            _feed_wdt()
             t0 = _mono_us()
             try:
                 return orig()
             finally:
                 dur = _us_diff(_mono_us(), t0)
+                _feed_wdt()
                 if dur < 0:
                     dur = 0
                 if dur >= GC_SLICE_STALL_US:
@@ -3524,61 +3635,77 @@ def gc_slice_room(spent_us, quantum_us=None):
     return (quantum_us - spent_us) >= (GC_SLICE_US + GC_SLICE_MARGIN_US)
 
 
+def _gc_hole():
+    """True when 16 bytes allocate without a collection.
+
+    Caller keeps automatic collection off. A failed alloc then returns
+    at once. With it on, this same alloc finishes the rest of the cycle
+    inside the call and the task watchdog can reboot the board.
+    """
+    try:
+        block = bytearray(16)
+    except Exception:
+        return False
+    del block
+    return True
+
+
+def _gc_keep_off():
+    try:
+        import gc
+    except Exception:
+        return
+    dis = getattr(gc, "disable", None)
+    if dis is None:
+        return
+    try:
+        dis()
+    except Exception:
+        pass
+
+
 def _gc_make_room():
-    """Free a 16-byte block when the sliced collector has fallen behind.
+    """Free a 16-byte block with explicit slices. Feed the watchdog between them.
 
     gc.disable() makes a failed alloc return at once, with no collect.
     The loop used to catch that MemoryError, feed the watchdog, and try
     the same alloc again, so the last frame stayed on the panel and the
-    serial line repeated once a second. A few slices run first. The
-    16-byte probe then finishes the cycle if no block was freed, because
-    automatic collection is on for that one call. It is turned back off
-    so a present does not take a surprise full sweep.
+    serial line repeated once a second. Turning collection back on and
+    allocating finished that cycle in one stall instead: last frame held,
+    panel went dark, boot splash, ring count restarted. Slices stay
+    explicit. The probe runs while collection is still off. Per-frame
+    slices that have not left a hole get this burst, one slice at a time.
     """
     try:
         import gc
     except Exception:
         return False
-    en = getattr(gc, "enable", None)
-    dis = getattr(gc, "disable", None)
-    isen = getattr(gc, "isenabled", None)
-    was_on = True
-    if isen is not None:
-        try:
-            was_on = bool(isen())
-        except Exception:
-            was_on = True
-    if en is not None:
-        try:
-            en()
-        except Exception:
-            pass
+    _gc_keep_off()
+    t0 = _mono_us()
     i = 0
-    while i < 8:
+    ok = False
+    while i < GC_ROOM_SLICES:
         _feed_wdt()
         try:
             gc.collect()
         except Exception:
             break
         i += 1
-    ok = False
-    try:
-        block = bytearray(16)
-        ok = True
-        del block
-    except Exception:
-        ok = False
-    if was_on:
-        if en is not None:
-            try:
-                en()
-            except Exception:
-                pass
-    elif dis is not None:
+        if _gc_hole():
+            ok = True
+            break
+        if _us_diff(_mono_us(), t0) >= GC_ROOM_BUDGET_US:
+            break
+    if ok:
+        # The probe block is garbage until a slice sweeps it. One more
+        # slice puts that hole back before the frame allocates for real.
+        _feed_wdt()
         try:
-            dis()
+            gc.collect()
         except Exception:
             pass
+    _feed_wdt()
+    _gc_keep_off()
     return ok
 
 
@@ -9081,6 +9208,10 @@ def _show_boot_splash(lcd):
 
 def main():
     global _BTN_HOOK
+    # Before splash, caches, and the loop. Boot lines and the 1 Hz frame
+    # line both go through the guard, so a host that is not reading cannot
+    # block the CDC write that Windows turns into a surprise removal.
+    _install_cdc_guard()
     _begin_keep_splash()
     lcd = Lcd
     # Paint again in case this boot did not come through boot.py. The
@@ -9257,8 +9388,8 @@ def main():
             # The panel has this frame. One slice, including when this frame
             # already ran long, so a drive cannot fill the heap and stall.
             _gc_after_present(_us_diff(_mono_us(), frame_started))
-            # Once a minute, finish a cycle if the slices have not kept a
-            # 16-byte hole. An overnight desk run otherwise fills the heap.
+            # Once a minute, slice until a 16-byte hole exists. Automatic
+            # collection stays off: the probe must not finish the cycle.
             if gc_room_ms == 0 or time.ticks_diff(now, gc_room_ms) >= 60000:
                 gc_room_ms = now
                 _gc_make_room()
