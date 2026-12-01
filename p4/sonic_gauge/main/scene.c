@@ -51,7 +51,8 @@ static const char *TAG = "scene";
 #define HUD_BAR_DY 4
 
 #define FX_FRAME_MS 66
-#define IDLE_TRIGGER_MS 3500
+/* One fidget after this many finished idle loops, never mid-loop. */
+#define IDLE_TRIGGER_CYCLES 10
 #define BOOST_END_MS 2000
 #define VTEC_ON_RPM 5400
 #define VTEC_OFF_RPM 5100
@@ -167,9 +168,8 @@ static int s_chao_live;
 static int s_tag = TAG_IDLE;
 static int s_anim_i;
 static int s_anim_accum;
-static int s_idle_wait;
+static int s_idle_cycles;
 static int s_triggering;
-static int s_fidget_pending;
 static int s_run_pending = -1;
 static int s_below_ms;
 
@@ -424,28 +424,18 @@ static void anim_tick(float speed, int rpm, int dt_ms)
     if (hold_run) {
         tag = s_tag;
     } else if (speed < 1.0f && rpm > SPIN_RPM && s_n_spin > 0) {
-        s_idle_wait = 0;
+        s_idle_cycles = 0;
         s_triggering = 0;
-        s_fidget_pending = 0;
         tag = TAG_SPIN;
     } else if (speed < 1.0f) {
         if (s_triggering && s_n_trigger > 0) {
             tag = TAG_TRIGGER;
         } else {
             tag = TAG_IDLE;
-            /* 3500 ms lands mid-loop (about idle_5). Wait for the wrap
-               so the fidget does not snap back to the start pose. */
-            if (!s_fidget_pending) {
-                s_idle_wait += dt_ms;
-                if (s_idle_wait >= IDLE_TRIGGER_MS && s_n_trigger > 0) {
-                    s_fidget_pending = 1;
-                }
-            }
         }
     } else {
-        s_idle_wait = 0;
+        s_idle_cycles = 0;
         s_triggering = 0;
-        s_fidget_pending = 0;
         if (speed < SPEED_SLOW) {
             tag = TAG_SLOW;
         } else if (speed < SPEED_FAST) {
@@ -491,11 +481,15 @@ static void anim_tick(float speed, int rpm, int dt_ms)
     if (s_tag == TAG_TRIGGER) {
         s_triggering = 0;
         s_tag = TAG_IDLE;
-        s_idle_wait = 0;
-    } else if (s_tag == TAG_IDLE && s_fidget_pending && tag_count(TAG_TRIGGER) > 0) {
-        s_fidget_pending = 0;
-        s_triggering = 1;
-        s_tag = TAG_TRIGGER;
+        s_idle_cycles = 0;
+    } else if (s_tag == TAG_IDLE && tag_count(TAG_TRIGGER) > 0) {
+        /* Count only a loop that played through to its last frame. */
+        s_idle_cycles++;
+        if (s_idle_cycles >= IDLE_TRIGGER_CYCLES) {
+            s_idle_cycles = 0;
+            s_triggering = 1;
+            s_tag = TAG_TRIGGER;
+        }
     }
     if (tag_is_run(s_run_pending) && s_run_pending != s_tag && tag_count(s_run_pending) > 0) {
         s_tag = s_run_pending;
