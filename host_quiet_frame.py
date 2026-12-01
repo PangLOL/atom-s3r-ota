@@ -157,6 +157,24 @@ def main():
     assert start is False and armed is False and idle is None
     start, armed, idle = fw.auto_sweep_due(10000, 0, False, False, False, None)
     assert start is False and idle == 10000
+    assert fw._auto_sweep_enabled is True
+    held_sweep = fw.Sweep()
+    held_sweep.active = True
+    fw._auto_sweep_run = False
+    assert fw._cut_auto_sweep(held_sweep, object(), {}, 5000, 4900) == 4900
+    assert held_sweep.active is True
+    fw._begin_button_sweep(held_sweep, 5000)
+    assert fw._auto_sweep_run is False and held_sweep.active is True
+    fw._begin_auto_sweep(held_sweep, 5000)
+    assert fw._auto_sweep_run is True and held_sweep.active is True
+    quiet_bus = object()
+    # Last frame is outside the fault window, and this bus has nothing queued.
+    assert fw._cut_auto_sweep(held_sweep, quiet_bus, {}, 8000, 1000) == 1000
+    assert held_sweep.active is True and fw._auto_sweep_run is True
+    # A frame inside the fault window is live CAN. The auto run ends.
+    assert fw._cut_auto_sweep(held_sweep, quiet_bus, {}, 8000, 7000) == 7000
+    assert held_sweep.active is False and fw._auto_sweep_run is False
+    fw._auto_sweep_run = False
     if not hasattr(fw.M5, "update"):
         fw.M5.update = lambda: None
 
@@ -213,17 +231,18 @@ def main():
     try:
         buf = io.StringIO()
         sys.stdout = buf
-        assert fw._auto_sweep_enabled is False
-        fw.toggle_auto_sweep()
         assert fw._auto_sweep_enabled is True
-        assert buf.getvalue() == "auto-sweep on\n"
-        buf.seek(0)
-        buf.truncate()
         fw.toggle_auto_sweep()
         assert fw._auto_sweep_enabled is False
         assert buf.getvalue() == "auto-sweep off\n"
+        buf.seek(0)
+        buf.truncate()
+        fw.toggle_auto_sweep()
+        assert fw._auto_sweep_enabled is True
+        assert buf.getvalue() == "auto-sweep on\n"
     finally:
-        fw._auto_sweep_enabled = False
+        fw._auto_sweep_enabled = True
+        fw._auto_sweep_run = False
         sys.stdout = saved
 
     class _Fr(object):

@@ -3817,8 +3817,10 @@ def live_can(bus, last_rx_ms, now):
     return gap <= WATCHDOG_MS
 
 
-# Off-vehicle only. 10 s after the first present, then 20 s after each
-# sweep returns to rest. Never while a sweep is running or CAN is live.
+# On after boot. 10 s after the first present, then 20 s after each
+# sweep returns to rest. A live CAN bus blocks the next auto start, and
+# a sweep this path already started ends when a frame arrives. A single
+# press is a separate run and is not cut.
 AUTO_SWEEP_BOOT_MS = 10000
 AUTO_SWEEP_IDLE_MS = 20000
 # Two face-button clicks inside this window toggle auto-sweep. 320 ms is
@@ -3826,9 +3828,11 @@ AUTO_SWEEP_IDLE_MS = 20000
 # around 150–300 ms) and short enough that a single press still starts
 # the bench sweep before its first stage is noticeable.
 AUTO_SWEEP_DOUBLE_MS = 320
-# Off until a double press turns it on. A desk or a car must not start
-# the bench sweep by itself.
-_auto_sweep_enabled = False
+# Desk default. A double press turns it off. Live CAN, not this flag,
+# is what keeps the bench sweep off the road.
+_auto_sweep_enabled = True
+# True only while the running sweep was started by auto-sweep.
+_auto_sweep_run = False
 
 
 def toggle_auto_sweep(now=None):
@@ -3839,6 +3843,46 @@ def toggle_auto_sweep(now=None):
         print("auto-sweep on")
     else:
         print("auto-sweep off")
+
+
+def _begin_button_sweep(sweep, now=None):
+    """Single press. Live CAN does not cut this run."""
+    global _auto_sweep_run
+    _auto_sweep_run = False
+    if now is None:
+        now = time.ticks_ms()
+    sweep.start(now)
+
+
+def _begin_auto_sweep(sweep, now):
+    """Mark the run so a later live frame can end it."""
+    global _auto_sweep_run
+    _auto_sweep_run = True
+    sweep.start(now)
+
+
+def _cut_auto_sweep(sweep, bus, values, now, last_rx_ms):
+    """Drain CAN during an auto sweep. One live frame ends that sweep.
+
+    Returns last_rx_ms. A single-press sweep leaves this on the first
+    line, so the bus stays unread until that run finishes. The drain
+    uses the same zero-timeout path as the idle loop.
+    """
+    global _auto_sweep_run
+    if not _auto_sweep_run or sweep is None or not sweep.active:
+        return last_rx_ms
+    nrx = 0
+    try:
+        if bus is not None:
+            nrx = pull_frames(bus, values, now)
+    except Exception:
+        _CAN_TEL["err"] += 1
+    if nrx:
+        last_rx_ms = now
+    if live_can(bus, last_rx_ms, now):
+        sweep.active = False
+        _auto_sweep_run = False
+    return last_rx_ms
 
 
 def auto_sweep_due(now, present_t0, active, can_live, boot_armed, idle_since, enabled=True):
@@ -9207,7 +9251,7 @@ def _show_boot_splash(lcd):
 
 
 def main():
-    global _BTN_HOOK
+    global _BTN_HOOK, _auto_sweep_run
     # Before splash, caches, and the loop. Boot lines and the 1 Hz frame
     # line both go through the guard, so a host that is not reading cannot
     # block the CDC write that Windows turns into a surprise removal.
@@ -9219,7 +9263,11 @@ def main():
     _show_boot_splash(lcd)
     pack = try_load_pixidx()
     sweep = Sweep()
-    button = ButtonWatch(find_btn(), sweep.start, toggle_auto_sweep)
+
+    def _button_sweep(now):
+        _begin_button_sweep(sweep, now)
+
+    button = ButtonWatch(find_btn(), _button_sweep, toggle_auto_sweep)
     # Ocean and sprite caches allocate here. Arm the watchdog after that so
     # the first build cannot reset the device.
     ui = Dashboard(lcd, pack, button=button)
@@ -9285,6 +9333,16 @@ def main():
             button.poll(now)
             _poll_flash_quiet()
 
+            if sweep.active and _auto_sweep_run:
+                # The sweep branch below does not read the bus. Drain here
+                # so a car that starts talking ends this auto run instead
+                # of playing the bench speeds out.
+                _brk_enter("can")
+                try:
+                    last_rx_ms = _cut_auto_sweep(sweep, bus, values, now, last_rx_ms)
+                finally:
+                    _brk_exit()
+
             if sweep.active:
                 _brk_enter("sweep")
                 try:
@@ -9292,6 +9350,8 @@ def main():
                     if swept is not None:
                         values.update(swept)
                     fault = False
+                    if not sweep.active:
+                        _auto_sweep_run = False
                 finally:
                     _brk_exit()
             else:
@@ -9333,7 +9393,7 @@ def main():
                     _auto_sweep_enabled,
                 )
                 if start_auto:
-                    sweep.start(now)
+                    _begin_auto_sweep(sweep, now)
                     swept = sweep.step(now)
                     if swept is not None:
                         values.update(swept)
