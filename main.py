@@ -1326,6 +1326,7 @@ def _call_panel(fn):
         else:
             _BUS["edges"] = (-1, -1, -1)
     _feed_wdt()
+    _phase("push")
     try:
         t_ms = time.ticks_ms()
     except Exception:
@@ -2135,13 +2136,28 @@ def _stdout_can_write():
     error, or a zero before any writable poll used to print anyway. The
     write then blocked in the CDC buffer: Windows logged the device
     missing on the bus, and the watchdog was not fed. Those cases skip.
-    Counters stay put when this returns False.
+    A miss backs off for a quarter second so the frame loop does not
+    poll the USB driver thirty times a second. Counters stay put when
+    this returns False. The byte-at-a-time guard does not use this hold.
     """
+    global _STDOUT_RETRY_AT
+    now_fn = getattr(time, "ticks_ms", None)
+    now = now_fn() if now_fn is not None else 0
+    if _stdout_retry_wait(now):
+        return False
     _brk_enter("cdc")
     try:
-        return _stdout_can_write_body()
+        ok = _stdout_can_write_body()
     finally:
         _brk_exit()
+    if ok:
+        _STDOUT_RETRY_AT = 0
+    else:
+        try:
+            _STDOUT_RETRY_AT = time.ticks_add(now, 250)
+        except Exception:
+            _STDOUT_RETRY_AT = now + 250
+    return ok
 
 
 def _stdout_stream():
@@ -2232,12 +2248,13 @@ class _CdcGuard(object):
 
 def _install_cdc_guard():
     """Send later prints through _CdcGuard. One install, at the start of main."""
-    global _STDOUT_SINK, _STDOUT_POLL
+    global _STDOUT_SINK, _STDOUT_POLL, _STDOUT_RETRY_AT
     cur = sys.stdout
     if getattr(cur, "_cdc_guard", False):
         return
     _STDOUT_SINK = cur
     _STDOUT_POLL = 0
+    _STDOUT_RETRY_AT = 0
     try:
         sys.stdout = _CdcGuard()
     except Exception:
@@ -2399,6 +2416,93 @@ def _init_wdt():
             return
         except Exception:
             _WDT = None
+
+
+# Last stage written into RTC memory. A task-watchdog reset keeps that
+# RAM, and the 9 s USB gap swallows the ROM banner, so the next boot
+# prints it. Power-on clears it. Names stay short and ascii.
+_PHASE = "boot"
+_STDOUT_RETRY_AT = 0
+
+
+def _rtc():
+    try:
+        import machine
+        return machine.RTC()
+    except Exception:
+        return None
+
+
+def _phase(name):
+    """Remember the stage we are about to enter. A hang leaves this behind."""
+    global _PHASE
+    if not name:
+        name = "na"
+    _PHASE = name
+    rtc = _rtc()
+    if rtc is None:
+        return
+    try:
+        rtc.memory(name.encode("ascii")[:16])
+    except Exception:
+        pass
+
+
+def _phase_read():
+    rtc = _rtc()
+    if rtc is None:
+        return "na"
+    try:
+        data = rtc.memory()
+    except Exception:
+        return "na"
+    if not data:
+        return "none"
+    try:
+        text = data.decode("ascii").strip()
+    except Exception:
+        return "bad"
+    if not text:
+        return "none"
+    return text[:16]
+
+
+def _reset_cause_text():
+    """WDT, power, hard, soft, or a numeric code. na when machine is absent."""
+    try:
+        import machine
+    except Exception:
+        return "na"
+    try:
+        cause = machine.reset_cause()
+    except Exception:
+        return "na"
+    for attr, name in (
+        ("PWRON_RESET", "power"),
+        ("HARD_RESET", "hard"),
+        ("WDT_RESET", "wdt"),
+        ("DEEPSLEEP_RESET", "deepsleep"),
+        ("SOFT_RESET", "soft"),
+    ):
+        val = getattr(machine, attr, None)
+        if val is not None and cause == val:
+            return name
+    try:
+        return "c%d" % int(cause)
+    except Exception:
+        return "na"
+
+
+def _report_last_reset():
+    """One short line on the real stream. The guard must not drop it."""
+    _cdc_write_raw("rst %s phase %s\n" % (_reset_cause_text(), _phase_read()))
+
+
+def _stdout_retry_wait(now):
+    at = _STDOUT_RETRY_AT
+    if not at:
+        return False
+    return _ms_diff(at, now) > 0
 
 
 def _arm_socket_timeout(seconds):
@@ -3548,6 +3652,7 @@ def _install_pause_gc():
             # allocator finishing the cycle with automatic collection on,
             # which does not go through this wrapper.
             _feed_wdt()
+            _phase("gc")
             t0 = _mono_us()
             try:
                 return orig()
@@ -3686,6 +3791,7 @@ def _gc_make_room():
     ok = False
     while i < GC_ROOM_SLICES:
         _feed_wdt()
+        _phase("gc")
         try:
             gc.collect()
         except Exception:
@@ -8330,6 +8436,7 @@ class Sprite:
                 if self._draw_native_frame(lcd, amount, fault):
                     return
             except Exception as e:
+                _phase("e" + type(e).__name__[:8])
                 print("native frame failed:", e)
                 self._native_ready = False
                 self._fx_in_buffer = False
@@ -9181,6 +9288,7 @@ def pull_frames(bus, values, now=None):
         now = time.ticks_ms()
     if _can_stick_until is not None and time.ticks_diff(_can_stick_until, now) > 0:
         return 0
+    _phase("can")
     try:
         _can_recover(bus, now)
     except Exception:
@@ -9256,6 +9364,10 @@ def main():
     # line both go through the guard, so a host that is not reading cannot
     # block the CDC write that Windows turns into a surprise removal.
     _install_cdc_guard()
+    # Before the splash. The previous run's RTC phase survives a watchdog
+    # reset, which is the line the 9 s USB gap used to swallow.
+    _report_last_reset()
+    _phase("boot")
     _begin_keep_splash()
     lcd = Lcd
     # Paint again in case this boot did not come through boot.py. The
@@ -9314,12 +9426,14 @@ def main():
         try:
             iter_us = _mono_us()
             _feed_wdt()
+            _phase("loop")
             if next_draw is not None:
                 # Sleep the microsecond leftover once. Do not come back and
                 # sleep_ms a remainder smaller than the 10 ms tick.
                 remain = _us_diff(next_draw, _mono_us())
                 if remain > 0:
                     _feed_wdt()
+                    _phase("sleep")
                     _brk_enter("sleep")
                     try:
                         _sleep_us(remain)
@@ -9393,6 +9507,7 @@ def main():
                     _auto_sweep_enabled,
                 )
                 if start_auto:
+                    _phase("sweep")
                     _begin_auto_sweep(sweep, now)
                     swept = sweep.step(now)
                     if swept is not None:
@@ -9472,6 +9587,7 @@ def main():
                 _brk_exit()
             _brk_commit(_us_diff(_mono_us(), iter_us))
         except Exception as e:
+            _phase("e" + type(e).__name__[:8])
             _feed_wdt()
             if isinstance(e, MemoryError):
                 _gc_make_room()

@@ -1521,6 +1521,28 @@ def main():
         sys.stdout = saved_out
         fw._STDOUT_SINK = None
         fw._STDOUT_POLL = 0
+    class _Rtc(object):
+        def __init__(self):
+            self.buf = b""
+
+        def memory(self, data=None):
+            if data is None:
+                return self.buf
+            self.buf = bytes(data)
+            return None
+
+    fake_rtc = _Rtc()
+    saved_rtc = fw._rtc
+    fw._rtc = lambda: fake_rtc
+    try:
+        assert fw._phase_read() == "none"
+        fw._phase("push")
+        assert fw._PHASE == "push"
+        assert fw._phase_read() == "push"
+        assert fw._reset_cause_text() == "na"
+    finally:
+        fw._rtc = saved_rtc
+        fw._PHASE = "boot"
     assert fw.FLASH_PREAMBLE == b"ATOMFLASH\n"
     assert fw.FLASH_ACK == "flash-quiet"
     assert fw._SERIAL_QUIET is False
