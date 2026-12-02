@@ -514,8 +514,9 @@ static int ppa_blend_rect(const void *bg, uint32_t bg_w, uint32_t bg_h,
     return 1;
 }
 
-/* A partial white sample is the glow skirt. It is added onto the scene,
-   not source-over'd, so the tiles stay visible under the light. */
+/* The skirt is white that belongs to the digits. It is placed on top of
+   the solid and the shadow. It is not added into the playfield, so a
+   scrolling tile does not tint the halo. */
 static int pix_is_glow(const uint8_t *p)
 {
     unsigned a = p[4];
@@ -549,7 +550,7 @@ static void stamp_glow(const uint8_t *pix, unsigned n, int ox)
     }
 }
 
-static void add_glow(uint16_t *fb)
+static void place_glow(uint16_t *fb)
 {
     int y;
     if (s_glow == 0 || fb == 0 || s_sp_w <= 0) {
@@ -561,27 +562,10 @@ static void add_glow(uint16_t *fb)
         uint16_t *dst = fb + (size_t)(s_sp_y + y) * FACE_W + (size_t)s_sp_x;
         for (x = 0; x < s_sp_w; x++) {
             unsigned a = row[x];
-            unsigned r;
-            unsigned g;
-            unsigned b;
-            uint16_t c;
             if (a == 0u) {
                 continue;
             }
-            c = dst[x];
-            r = (unsigned)(c >> 11) + (31u * a + 127u) / 255u;
-            g = (unsigned)((c >> 5) & 63u) + (63u * a + 127u) / 255u;
-            b = (unsigned)(c & 31u) + (31u * a + 127u) / 255u;
-            if (r > 31u) {
-                r = 31u;
-            }
-            if (g > 63u) {
-                g = 63u;
-            }
-            if (b > 31u) {
-                b = 31u;
-            }
-            dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
+            dst[x] = over565(dst[x], 255u, 255u, 255u, a);
         }
     }
 }
@@ -1846,7 +1830,7 @@ static void paint_digits(uint16_t *fb, int kmh)
     }
     if (s_sprite == 0 || s_dig_out == 0 || s_blend == 0) {
         blit_sprite(fb);
-        add_glow(fb);
+        place_glow(fb);
         return;
     }
     scratch_bytes = ((uint32_t)s_sp_w * (uint32_t)s_sp_h * 2u + 63u) & ~63u;
@@ -1856,7 +1840,7 @@ static void paint_digits(uint16_t *fb, int kmh)
                         s_dig_out, (uint32_t)s_sp_w, (uint32_t)s_sp_h, scratch_bytes,
                         0, 0, 0)) {
         blit_sprite(fb);
-        add_glow(fb);
+        place_glow(fb);
         return;
     }
     {
@@ -1867,7 +1851,7 @@ static void paint_digits(uint16_t *fb, int kmh)
                    (size_t)s_sp_w * sizeof(uint16_t));
         }
     }
-    add_glow(fb);
+    place_glow(fb);
 }
 
 static int face_kmh(float spd_kmh)
@@ -2080,7 +2064,7 @@ void face_blend_end(uint16_t *fb, float spd_kmh)
     if (s_digit_phase == 2) {
         ppa_wait();
         copy_digits(fb);
-        add_glow(fb);
+        place_glow(fb);
     } else {
         paint_digits(fb, s_out_kmh);
     }
