@@ -992,26 +992,29 @@ static void chao_draw(uint8_t *frame)
     if (s_n_chao[s_chao_type] < 1) {
         return;
     }
-    /* 0 and 1 are the side-view chase pair, facing right. 2 and 3 are
-       the front hover pair. The desk hold was drawing 0–1 and showed
-       the flying pose, so the hover is 2–3. Mirror the chase pair only
-       while it travels left. The exit off the left keeps face = 1.
-       Hover frames stay unmirrored. */
-    if (s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD) {
-        idx = 2 + (s_chao_i & 1);
-    } else {
-        idx = s_chao_i & 1;
-    }
-    if (idx >= s_n_chao[s_chao_type]) {
-        return;
-    }
-    fr = named(k_chao_name[s_chao_type], idx);
-    x = (int)s_chao_x;
-    y = (int)s_chao_y;
-    if (s_chao_face || idx >= 2) {
-        pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
-    } else {
-        pix_blit_mirror(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+    /* Amy, Knuckles, Sonic, and Tails pack chase in 0–1 and hover in
+       2–3. Normal is packed the other way: 0–1 hover, 2–3 chase.
+       Mirror the chase pose only on the leftward side change. The
+       exit off the left keeps face = 1. Hover is never mirrored. */
+    {
+        int hover = s_chao_phase == CHAO_FOLLOW && s_chao_side_phase == CHAO_HOLD;
+        int normal = s_chao_type == 0;
+        if (hover == normal) {
+            idx = s_chao_i & 1;
+        } else {
+            idx = 2 + (s_chao_i & 1);
+        }
+        if (idx >= s_n_chao[s_chao_type]) {
+            return;
+        }
+        fr = named(k_chao_name[s_chao_type], idx);
+        x = (int)s_chao_x;
+        y = (int)s_chao_y;
+        if (hover || s_chao_face) {
+            pix_blit(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+        } else {
+            pix_blit_mirror(frame, SCENE_W, SCENE_H, fr, x, y, 1, SCENE_H, 1);
+        }
     }
 }
 
