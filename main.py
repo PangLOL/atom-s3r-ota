@@ -794,6 +794,10 @@ def _boot_link():
 
 
 def main():
+    # Assigned when a sweep returns to rest. Without global, that write
+    # makes the earlier read a local, and the first active sweep raises
+    # UnboundLocalError before CAN, paint, or the next sample.
+    global _auto_sweep_run
     import M5
     from M5 import Lcd
 

@@ -198,6 +198,79 @@ def _check_can():
         raise SystemExit("throttle percent changed")
 
 
+class _OneFrame(object):
+    """One speed frame, then empty. any()/recv() match the sniffer's calls."""
+
+    def __init__(self):
+        self.left = 1
+
+    def any(self, *_args):
+        return self.left > 0
+
+    def recv(self, *_args, **_kwargs):
+        if self.left <= 0:
+            return None
+        self.left -= 1
+        return (0x158, False, False, 2, bytes((0x03, 0xE8)))
+
+
+def _check_sweep_loop():
+    """The desk loop died here: sweep.active made main() read a local.
+
+    Auto-sweep must still end on a live frame. A single press must run
+    to the end without that cut. A double press only toggles the flag.
+    """
+    code = sniffer.main.__code__
+    if "_auto_sweep_run" in code.co_varnames:
+        raise SystemExit("main() treats _auto_sweep_run as a local")
+
+    saved_run = sniffer._auto_sweep_run
+    saved_enabled = sniffer._auto_sweep_enabled
+    try:
+        sniffer._auto_sweep_run = False
+        sniffer._auto_sweep_enabled = True
+        values = {"spd": 0.0, "rpm": 800.0, "tps": 0.0, "clt": 70.0, "brk": 0.0}
+
+        auto = sniffer.Sweep()
+        sniffer._begin_auto_sweep(auto, 1000)
+        if not auto.active or not sniffer._auto_sweep_run:
+            raise SystemExit("auto-sweep did not arm")
+        # This is the read that raised once the sweep was active.
+        if auto.active and sniffer._auto_sweep_run:
+            sniffer._cut_auto_sweep(auto, _OneFrame(), values, 1000, 0)
+        if auto.active or sniffer._auto_sweep_run:
+            raise SystemExit("live CAN left the auto-sweep running")
+        if abs(values.get("spd", 0) - 10.0) > 0.01:
+            raise SystemExit("auto-sweep cut did not take the CAN frame")
+
+        button = sniffer.Sweep()
+        sniffer._begin_button_sweep(button, 2000)
+        if not button.active or sniffer._auto_sweep_run:
+            raise SystemExit("single press did not start an uncut sweep")
+        before = dict(values)
+        if button.active and sniffer._auto_sweep_run:
+            sniffer._cut_auto_sweep(button, _OneFrame(), values, 2000, 2000)
+        if not button.active or values != before:
+            raise SystemExit("CAN cut a single-press sweep")
+        if not button.step(2000, values):
+            raise SystemExit("single-press sweep did not step")
+        if not button.active:
+            raise SystemExit("single-press sweep ended on its first step")
+
+        started = button._t0
+        sniffer.toggle_auto_sweep(0)
+        if sniffer._auto_sweep_enabled:
+            raise SystemExit("double press did not turn auto-sweep off")
+        if not button.active or button._t0 != started:
+            raise SystemExit("double press started or stopped a sweep")
+        sniffer.toggle_auto_sweep(0)
+        if not sniffer._auto_sweep_enabled:
+            raise SystemExit("second double press did not turn auto-sweep on")
+    finally:
+        sniffer._auto_sweep_run = saved_run
+        sniffer._auto_sweep_enabled = saved_enabled
+
+
 def _check_flags():
     if sniffer.OTA_ENABLED or sniffer.BOOST_VFX:
         raise SystemExit("OTA or boost VFX is on")
@@ -212,6 +285,7 @@ def _check_flags():
 def main():
     _check_layout()
     _check_flags()
+    _check_sweep_loop()
     _check_can()
     values = _hold_values()
     for key in ("spd", "rpm", "tps", "clt"):
