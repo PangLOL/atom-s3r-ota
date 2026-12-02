@@ -42,6 +42,9 @@ static const char *TAG = "splash";
 
 #define SPLASH_W 720
 #define PIXELS ((size_t)SPLASH_W * (size_t)SPLASH_W)
+/* One source JPEG per gauge present. The pack is 24 fps; playing it on
+   this slot runs the motion about 25% faster, and every frame is shown once. */
+#define PRESENT_US 33333
 
 static const esp_partition_t *s_part;
 static jpeg_decoder_handle_t s_dec;
@@ -79,14 +82,6 @@ static void wait_until(int64_t deadline)
     }
     while (!s_stop && esp_timer_get_time() < deadline) {
     }
-}
-
-static int64_t frame_period_us(void)
-{
-    if (s_fps < 1) {
-        return 41667;
-    }
-    return 1000000 / (int64_t)s_fps;
 }
 
 static int read_hdr(void)
@@ -264,12 +259,11 @@ static void flip_to(int back)
     s_flip_gen = vsync_now();
 }
 
-/* Stage now, flip at due. drop_late skips a frame whose whole slot has
-   already passed, so a late decode cannot strobe two JPEGs back to back. */
+/* Stage now, flip on the 30 fps present. drop_late skips a JPEG whose
+   slot has already ended, so it is not flashed and replaced at once. */
 static int publish_at(int64_t due, int drop_late)
 {
     int back;
-    int64_t period = frame_period_us();
     back = stage_back();
     if (back < 0) {
         return 0;
@@ -280,7 +274,7 @@ static int publish_at(int64_t due, int drop_late)
     if (s_stop) {
         return 0;
     }
-    if (drop_late && esp_timer_get_time() >= due + period) {
+    if (drop_late && esp_timer_get_time() >= due + PRESENT_US) {
         return 0;
     }
     flip_to(back);
@@ -289,13 +283,13 @@ static int publish_at(int64_t due, int drop_late)
 
 static void splash_task(void *arg)
 {
-    int64_t period = frame_period_us();
     (void)arg;
     while (!s_stop) {
         int64_t play_at;
         int i;
-        /* Frame 0 is staged before the clock starts, so the later frames
-           each get a full period to decode instead of skipping on a 30 fps poll. */
+        /* Frame 0 is ready before the clock starts. Each later JPEG is
+           decoded during the previous present and flipped on the next
+           33333 us edge, one source frame per present. */
         if (!decode_jpeg(0)) {
             break;
         }
@@ -305,7 +299,7 @@ static void splash_task(void *arg)
         s_last = 0;
         play_at = esp_timer_get_time();
         for (i = 1; i < (int)s_nframes && !s_stop; i++) {
-            int64_t due = play_at + (int64_t)i * period;
+            int64_t due = play_at + (int64_t)i * PRESENT_US;
             if (!decode_jpeg(i)) {
                 continue;
             }
@@ -314,19 +308,13 @@ static void splash_task(void *arg)
             }
         }
         if (!s_stop && decode_jpeg(-1)) {
-            int64_t hold_at = play_at + (int64_t)s_nframes * period;
+            int64_t hold_at = play_at + (int64_t)s_nframes * PRESENT_US;
             if (publish_at(hold_at, 0)) {
                 s_last = -1;
             }
         }
         if (!s_stop) {
-            int64_t end = play_at + (int64_t)s_play + (int64_t)s_hold;
-            if (s_nframes > 0) {
-                int64_t played = play_at + (int64_t)s_nframes * period + (int64_t)s_hold;
-                if (played > end) {
-                    end = played;
-                }
-            }
+            int64_t end = play_at + (int64_t)s_nframes * PRESENT_US + (int64_t)s_hold;
             wait_until(end);
         }
     }
@@ -393,8 +381,8 @@ int splash_open(esp_lcd_panel_handle_t panel, uint16_t *fb0, uint16_t *fb1)
     /* Leave the panel black. The caller fades this still up, then plays. */
     s_last = -1;
     s_have = 1;
-    ESP_LOGI(TAG, "still decoded jpeg %u frames %u hold0 %u",
-             (unsigned)s_max_jpeg, (unsigned)s_nframes, (unsigned)s_hold0);
+    ESP_LOGI(TAG, "still decoded jpeg %u frames %u hold0 %u play %u",
+             (unsigned)s_max_jpeg, (unsigned)s_nframes, (unsigned)s_hold0, (unsigned)s_play);
     return 1;
 }
 

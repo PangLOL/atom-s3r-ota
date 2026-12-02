@@ -16,11 +16,11 @@ void splash_note_shown(uint16_t *fb);
 /* dst = decoded still * mul / 256. The still stays decoded until play starts. */
 void splash_dim_still(uint16_t *dst, unsigned mul);
 
-/* Play the 72-frame logo on its own 24 fps clock, then hold the still.
-   Each JPEG is decoded while the previous one is showing and flipped on
-   that frame's deadline, so a 30 fps poll cannot hold one frame twice
-   and skip the next. A new JPEG is copied into the idle framebuffer only
-   after a refresh has started on the buffer now showing. */
+/* Play each source JPEG for one 33333 us present, then hold the still.
+   The pack is authored at 24 fps; one frame per present runs it faster.
+   Decode happens while the previous frame is up, and the flip waits until
+   a refresh has started on the buffer now showing. A JPEG whose present
+   has already ended is not flipped. */
 void splash_play(void);
 
 /* Stop the player and copy the frame now on screen into dst (720x720 RGB565). */
