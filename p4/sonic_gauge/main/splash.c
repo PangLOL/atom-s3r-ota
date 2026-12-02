@@ -352,7 +352,20 @@ int splash_open(esp_lcd_panel_handle_t panel, uint16_t *fb0, uint16_t *fb1)
         return 0;
     }
     hook_vsync(1);
-    if (!decode_jpeg(-1) || !publish()) {
+    if (!decode_jpeg(-1)) {
+        hook_vsync(0);
+        return 0;
+    }
+    /* The idle DPI buffer is still the white fill from panel init.
+       Copy the still into both before the first flip, or that flip
+       presents a hard white circle. */
+    if (s_fb[0] != 0) {
+        memcpy(s_fb[0], s_rgb, PIXELS * sizeof(uint16_t));
+    }
+    if (s_fb[1] != 0 && s_fb[1] != s_fb[0]) {
+        memcpy(s_fb[1], s_rgb, PIXELS * sizeof(uint16_t));
+    }
+    if (!publish()) {
         hook_vsync(0);
         return 0;
     }

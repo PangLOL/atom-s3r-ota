@@ -59,6 +59,8 @@ static const char *TAG = "scene";
 #define VTEC_OFF_RPM 5100
 #define SPEED_SLOW 40.0f
 #define SPEED_FAST 80.0f
+/* Full-speed streaks only. Chao still leaves at SPEED_FAST. */
+#define SPARK_KMH 90.0f
 /* Atom feet (35, 91) sit at FEET_X/FEET_Y. Chao anchors move with him.
    He can join from 0 through just under 80 km/h, parked included.
    At 80 and above he leaves off the left, still facing right. */
@@ -530,7 +532,7 @@ static int fx_vtec(int rpm)
 
 static void fx_sync_spark(float speed)
 {
-    if (speed >= SPEED_FAST && s_n_spark > 0) {
+    if (speed >= SPARK_KMH && s_n_spark > 0) {
         if (s_spark_i < 0) {
             s_spark_i = 0;
         }

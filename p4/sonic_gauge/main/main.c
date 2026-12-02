@@ -274,7 +274,9 @@ void app_main(void)
         ESP_LOGE(TAG, "draw failed init %s", esp_err_to_name(err));
         s_panel = 0;
     } else {
-        bsp_display_backlight_on();
+        /* new() can light the panel while both DPI buffers are still
+           the white fill. Hold the lamp off until a real frame is in. */
+        bsp_display_backlight_off();
         ESP_LOGI(TAG, "panel up");
     }
     if (s_panel && esp_lcd_dpi_panel_get_frame_buffer(s_panel, 2, &s_fb[0], &s_fb[1]) == ESP_OK) {
@@ -286,10 +288,22 @@ void app_main(void)
                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     s_which = direct ? 1 : 0;
+    if (s_fb[0]) {
+        memset(s_fb[0], 0, (size_t)DST * DST * sizeof(uint16_t));
+    }
+    if (s_fb[1]) {
+        memset(s_fb[1], 0, (size_t)DST * DST * sizeof(uint16_t));
+    }
+    if (s_panel && s_fb[0]) {
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DST, DST, s_fb[0]);
+    }
     if (s_panel && s_fb[0] && s_fb[1] && splash_open(s_panel, s_fb[0], s_fb[1])) {
         splash = 1;
         s_which = 1;
+        bsp_display_backlight_on();
         splash_play();
+    } else if (s_panel) {
+        bsp_display_backlight_on();
     }
 
     {
@@ -510,7 +524,7 @@ void app_main(void)
         if (next_present == 0) {
             next_present = esp_timer_get_time();
         }
-        /* Snap the arc when the packet lands. Flip the panel on the grid. */
+        /* Paint when the packet lands. Flip the panel on the grid. */
         wait_paint(next_present, &sample, &early);
         if (!early) {
             wait_until(next_present);
@@ -529,19 +543,41 @@ void app_main(void)
         anim = (uint32_t)(t0 / ANIM_US);
         dest = s_fb[s_which];
         render_gauge(dest, rpm, spd, rpm, spd, tps, clt, anim, dt, fresh, sample.seen);
-        paint_end = esp_timer_get_time();
-        if (early) {
-            wait_until(next_present);
-        }
-        pre_present = esp_timer_get_time();
-        if (s_panel) {
-            present_fb(dest);
+        /* The scene stays on this slot. When the draw finished with
+           time before the flip, show it now and repaint the same scene
+           with a newer arc for the deadline. A second full scene does
+           not fit in 33333 us. */
+        {
+            int held = 0;
+            if (s_panel && s_tach_ok && next_present - esp_timer_get_time() > 16000) {
+                present_fb(dest);
+                presents++;
+                held = 1;
+                radio_sample(&sample);
+                apply_hold(&sample, &fresh, &rpm, &spd, &tps, &clt);
+                if (fresh) {
+                    s_arc_pkts = sample.packets;
+                }
+                if (face_arc_refresh(s_fb[s_which], rpm, spd) &&
+                    esp_timer_get_time() < next_present) {
+                    dest = s_fb[s_which];
+                    held = 0;
+                }
+            }
+            paint_end = esp_timer_get_time();
+            if (esp_timer_get_time() < next_present) {
+                wait_until(next_present);
+            }
+            pre_present = esp_timer_get_time();
+            if (s_panel && !held) {
+                present_fb(dest);
+                presents++;
+            }
         }
         draw_us = (paint_end - t0) + (esp_timer_get_time() - pre_present);
         if (draw_us > draw_max) {
             draw_max = draw_us;
         }
-        presents++;
         next_present += FRAME_US;
         if (esp_timer_get_time() > next_present) {
             int64_t late = esp_timer_get_time() - next_present;

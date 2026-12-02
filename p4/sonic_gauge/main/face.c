@@ -140,6 +140,10 @@ static int s_digits_synced;
 static int s_plate_red;
 static int s_tgt = -1;
 static int s_step_limit = 1;
+/* Live arc position. A 16 ms time constant hides a single 30 fps step
+   without the old multi-frame catch-up. The opening still uses s_step_limit. */
+static float s_arc = -1.f;
+static int64_t s_arc_us;
 static unsigned s_span_lo;
 static unsigned s_span_hi;
 static int s_force_reels;
@@ -1487,14 +1491,69 @@ static void apply_marks(void)
     }
 }
 
-/* s_step_limit 0 snaps to the sample. The opening keeps a small cap so
-   the boot sweep stays a walk. Live play does not ease across frames. */
+/* One present is 33 ms. This closes most of a jump inside that present
+   and the rest on the next, which is shorter than a 30–60 ms ease and
+   is not a one-degree walk. The opening does not use it. */
+#define ARC_TAU_S 0.016f
+
+static int live_pad(int want)
+{
+    int64_t now = esp_timer_get_time();
+    float dt = ARC_TAU_S;
+    float target;
+    float k;
+    int step;
+    if (s_arc_us != 0) {
+        dt = (float)(now - s_arc_us) * (1.0f / 1000000.0f);
+    }
+    s_arc_us = now;
+    if (dt < 0.0f) {
+        dt = 0.0f;
+    }
+    if (dt > 0.05f) {
+        dt = 0.05f;
+    }
+    /* First live sample, or a return from rest: sit on the new rpm.
+       The opening has already caught the boot sweep up. */
+    if (s_arc < 0.0f) {
+        if (want < 0) {
+            return -1;
+        }
+        s_arc = (float)want;
+        return want;
+    }
+    target = (want < 0) ? -1.0f : (float)want;
+    k = 1.0f - expf(-dt / ARC_TAU_S);
+    s_arc += (target - s_arc) * k;
+    if (s_arc > target) {
+        if (s_arc - target < 0.35f) {
+            s_arc = target;
+        }
+    } else if (target - s_arc < 0.35f) {
+        s_arc = target;
+    }
+    if (s_arc < 0.0f) {
+        s_arc = -1.0f;
+        return -1;
+    }
+    step = (int)(s_arc + 0.5f);
+    if (step < 0) {
+        step = 0;
+    }
+    if (step > (int)BUCKETS - 1) {
+        step = (int)BUCKETS - 1;
+    }
+    return step;
+}
+
+/* s_step_limit 0 is the live pad above. The opening keeps a small cap so
+   the boot sweep stays a walk. */
 static int approach_bkt(int have, int want)
 {
     int lim = s_step_limit;
     int d;
     if (lim <= 0) {
-        return want;
+        return live_pad(want);
     }
     if (want > have) {
         d = want - have;
@@ -1872,7 +1931,7 @@ static int face_kmh(float spd_kmh)
 
 void face_set_catchup(int max_degrees)
 {
-    /* 0 is the live snap: the next blend jumps to the rpm just sampled. */
+    /* 0 is the live pad: a short time constant, not a one-degree walk. */
     if (max_degrees <= 0) {
         s_step_limit = 0;
         return;
@@ -2071,4 +2130,26 @@ void face_blend_end(uint16_t *fb, float spd_kmh)
     s_us_digit += esp_timer_get_time() - t1;
     s_digit_phase = 0;
     s_last_us = s_us_sweep + s_us_zoom + s_us_plate + s_us_digit;
+}
+
+int face_arc_refresh(uint16_t *fb, int rpm, float spd_kmh)
+{
+    int shown;
+    int ok;
+    /* The zoom face_zoom will overwrite next is the scene already
+       composited. Repaint that scene with a newer arc. Do not swap. */
+    if (!s_ready || fb == 0 || s_step_limit > 0 || s_zoom[0] == 0 || s_zoom[1] == 0) {
+        return 0;
+    }
+    if (s_zoom_show == s_zoom_next) {
+        return 0;
+    }
+    shown = s_zoom_show;
+    s_zoom_show = s_zoom_next;
+    ok = face_blend_begin(fb, rpm, spd_kmh);
+    if (ok) {
+        face_blend_end(fb, spd_kmh);
+    }
+    s_zoom_show = shown;
+    return ok;
 }
