@@ -5858,6 +5858,9 @@ class Sprite:
         self._ring_got = 0
         self.anim_tag = "idle"
         self._run_pending = None
+        # A later failed present must not paint scenery over this frame.
+        self._good_present = False
+        self._paint_sonic_ok = True
         self.anim_i = 0
         self.anim_accum = 0
         self.idle_wait = 0
@@ -8232,34 +8235,46 @@ class Sprite:
         hud_us = 0
         sonic_us = 0
         rings_us = 0
+        # One bad sparkle used to abort this loop after compose had already
+        # erased Sonic. The fallback then painted that scenery onto the
+        # panel. Skip the bad stamp and keep going.
+        sonic_planned = False
+        sonic_drew = False
         for p in places:
             kind = p[7]
             if kind != "sonic" and kind != "hud" and kind != "rings":
                 kind = "rings"
+            if p[0] == "sonic" or kind == "sonic":
+                sonic_planned = True
             ts = _mono_us()
             _brk_enter(kind)
             try:
-                fr = p[5]
-                if fr.nruns and hasattr(gh, "stamp_runs"):
-                    if p[6] > 0:
-                        pairs = _tint_pair_bytes(self.pack, fr, p[6])
+                try:
+                    fr = p[5]
+                    if fr.nruns and hasattr(gh, "stamp_runs"):
+                        if p[6] > 0:
+                            pairs = _tint_pair_bytes(self.pack, fr, p[6])
+                        else:
+                            pal_id = fr.pal_id
+                            if pal_id < 0 or pal_id >= len(self.pack.pair_bytes):
+                                pal_id = 0
+                            pairs = self.pack.pair_bytes[pal_id]
+                        runs = fr.runs
+                        nruns = fr.nruns
+                        if p[0] == "chao" and not self.chao_face:
+                            runs, nruns = self._chao_flipped_runs(fr)
+                        gh.stamp_runs(
+                            window, vw, vh, runs, nruns, pairs, len(pairs) // 2, p[1], p[2]
+                        )
                     else:
-                        pal_id = fr.pal_id
-                        if pal_id < 0 or pal_id >= len(self.pack.pair_bytes):
-                            pal_id = 0
-                        pairs = self.pack.pair_bytes[pal_id]
-                    runs = fr.runs
-                    nruns = fr.nruns
-                    if p[0] == "chao" and not self.chao_face:
-                        runs, nruns = self._chao_flipped_runs(fr)
-                    gh.stamp_runs(
-                        window, vw, vh, runs, nruns, pairs, len(pairs) // 2, p[1], p[2]
-                    )
-                else:
-                    rgb, mask = self._native_views(fr, p[6])
-                    if p[0] == "chao" and not self.chao_face:
-                        rgb, mask = _mirror_baked(rgb, mask, fr.w, fr.h)
-                    gh.stamp(window, vw, vh, rgb, mask, fr.w, fr.h, p[1], p[2])
+                        rgb, mask = self._native_views(fr, p[6])
+                        if p[0] == "chao" and not self.chao_face:
+                            rgb, mask = _mirror_baked(rgb, mask, fr.w, fr.h)
+                        gh.stamp(window, vw, vh, rgb, mask, fr.w, fr.h, p[1], p[2])
+                    if p[0] == "sonic" or kind == "sonic":
+                        sonic_drew = True
+                except Exception as e:
+                    _phase("e" + type(e).__name__[:8])
             finally:
                 _brk_exit()
             dt = _us_diff(_mono_us(), ts)
@@ -8328,6 +8343,9 @@ class Sprite:
         times[4] = rings_us
         times[5] = fx_us
         times[6] = dig_us
+        # Digits may have drawn. Without Sonic the frame is the scenery
+        # dropout: do not present it.
+        self._paint_sonic_ok = sonic_drew or not sonic_planned
         return times
 
     def _present_copy(self, src):
@@ -8379,6 +8397,9 @@ class Sprite:
             held = 1
         else:
             times = self._paint_native(amount, True, True)
+            if not self._paint_sonic_ok:
+                self._native_ready = False
+                return False
             compose_us = times[0]
             stamp_us = times[1]
             hud_us = times[2]
@@ -8430,6 +8451,7 @@ class Sprite:
             self._playfield_stamped = False
             return False
         self._corner_pushed = True
+        self._good_present = True
         _note_presented()
         self._fx_in_buffer = True
         self._playfield_stamped = True
@@ -8455,6 +8477,10 @@ class Sprite:
                 self._native_ready = False
                 self._fx_in_buffer = False
                 self._play_valid = False
+        # Native already showed a complete frame. A failed follow-up must
+        # not paint the sea over it. That paint is the scenery dropout.
+        if self._good_present:
+            return
         far = pack.by_name.get("far_bg")
         mid = pack.by_name.get("mid_bg")
         off = int(self.scroll)
@@ -8589,6 +8615,11 @@ class Sprite:
         if ocean_ready:
             self._note_timing(compose_us, stamp_us, push_us, held)
         if not self._playfield_stamped:
+            # The tile blit writes scenery straight to the panel. Once a
+            # complete frame has been shown, a failed present must leave
+            # that frame up. Overwriting it is the Sonic dropout.
+            if self._good_present:
+                return
             if not window_ready:
                 if far is not None:
                     blit_tiled_x(lcd, pack, far, 0, off, pal_b, 0, GAUGE_Y)
