@@ -297,10 +297,30 @@ void app_main(void)
     if (s_panel && s_fb[0]) {
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, DST, DST, s_fb[0]);
     }
-    if (s_panel && s_fb[0] && s_fb[1] && splash_open(s_panel, s_fb[0], s_fb[1])) {
-        splash = 1;
+    /* fb[0] is the black frame on screen. The next present writes the other. */
+    if (s_fb[1]) {
         s_which = 1;
+    }
+    if (s_panel && s_fb[0] && s_fb[1] && splash_open(s_panel, s_fb[0], s_fb[1])) {
+        uint16_t *shown = s_fb[0];
+        splash = 1;
+        /* Lamp comes up on black, then the still fades in. The full still
+           is not what the lamp first shows. */
         bsp_display_backlight_on();
+        next_present = esp_timer_get_time();
+        for (int i = 1; i <= FADE_FRAMES; i++) {
+            int64_t t0 = esp_timer_get_time();
+            unsigned mul = (unsigned)(i * 256 / FADE_FRAMES);
+            uint16_t *dest = s_fb[s_which];
+            splash_dim_still(dest, mul);
+            present_fb(dest);
+            shown = dest;
+            pace(&next_present, t0, &draw_max, &presents, &overruns);
+        }
+        /* The idle buffer still holds an earlier fade step. The first
+           animation flip would strobe it if it is left dim. */
+        splash_dim_still(s_fb[s_which], 256);
+        splash_note_shown(shown);
         splash_play();
     } else if (s_panel) {
         bsp_display_backlight_on();
@@ -386,7 +406,16 @@ void app_main(void)
             }
         }
         if (splash) {
+            uint16_t *on;
             splash_stop(scratch);
+            /* The player flipped on its own clock. The next fade has to
+               write the idle buffer, not the one still being scanned. */
+            on = splash_shown();
+            if (on == s_fb[0] && s_fb[1] != 0) {
+                s_which = 1;
+            } else {
+                s_which = 0;
+            }
         } else {
             memset(scratch, 0, (size_t)DST * DST * sizeof(uint16_t));
         }

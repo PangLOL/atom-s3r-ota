@@ -41,7 +41,6 @@
 static const char *TAG = "splash";
 
 #define SPLASH_W 720
-#define FRAME_US 33333
 #define PIXELS ((size_t)SPLASH_W * (size_t)SPLASH_W)
 
 static const esp_partition_t *s_part;
@@ -62,28 +61,32 @@ static esp_lcd_panel_handle_t s_panel;
 static uint16_t *s_fb[2];
 static int s_which;
 static int s_have;
-static int64_t s_t0;
 static volatile int s_stop;
 static SemaphoreHandle_t s_done;
 static TaskHandle_t s_task;
 static int s_last = -2;
+static int s_hooked;
 /* DPI restarts the scan of cur_fb_index when a refresh finishes. Copying the
    next JPEG into a buffer before that restart has left it is a torn frame. */
 static uint32_t s_vsync_gen;
 static uint32_t s_flip_gen;
 
+/* Short sleeps so splash_stop is noticed during the hold, not a frame later. */
 static void wait_until(int64_t deadline)
 {
-    int64_t now = esp_timer_get_time();
-    if (now >= deadline) {
-        return;
+    while (!s_stop && esp_timer_get_time() + 2000 < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    int64_t remain = deadline - now;
-    if (remain > 2000) {
-        vTaskDelay(pdMS_TO_TICKS((int)((remain - 1000) / 1000)));
+    while (!s_stop && esp_timer_get_time() < deadline) {
     }
-    while (esp_timer_get_time() < deadline) {
+}
+
+static int64_t frame_period_us(void)
+{
+    if (s_fps < 1) {
+        return 41667;
     }
+    return 1000000 / (int64_t)s_fps;
 }
 
 static int read_hdr(void)
@@ -134,38 +137,6 @@ static int read_hdr(void)
         table += 8;
     }
     return 1;
-}
-
-/* -1 = hold the still. 0..nframes-1 = cycle frame. */
-static int pick(int64_t elapsed)
-{
-    int64_t t;
-    int64_t period;
-    int64_t m;
-    int idx;
-    if (s_hold0 == 0 || s_play == 0) {
-        return -1;
-    }
-    if (elapsed < (int64_t)s_hold0) {
-        return -1;
-    }
-    t = elapsed - (int64_t)s_hold0;
-    period = (int64_t)s_play + (int64_t)s_hold;
-    if (period <= 0) {
-        return -1;
-    }
-    m = t % period;
-    if (m >= (int64_t)s_play) {
-        return -1;
-    }
-    idx = (int)((m * (int64_t)s_fps + 500000) / 1000000);
-    if (idx < 0) {
-        idx = 0;
-    }
-    if (idx >= (int)s_nframes) {
-        idx = (int)s_nframes - 1;
-    }
-    return idx;
 }
 
 /* Decode one JPEG into the offscreen RGB565 buffer. The panel buffers are
@@ -232,17 +203,26 @@ static void hook_vsync(int on)
         cbs.on_refresh_done = splash_on_refresh;
     }
     if (esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL) == ESP_OK && on) {
+        s_hooked = 1;
         ESP_LOGI(TAG, "refresh hook");
+    } else if (on) {
+        s_hooked = 0;
+        ESP_LOGW(TAG, "refresh hook missing");
+    } else {
+        s_hooked = 0;
     }
 }
 
 /* Block until a refresh has started since the last flip. That refresh is
-   scanning the buffer on screen, so the other one is idle. 50 ms covers a
-   20 Hz panel if the callback never arrives. */
+   scanning the buffer on screen, so the other one is idle. */
 static void wait_scan_settled(void)
 {
     uint32_t seen = s_flip_gen;
-    int64_t deadline = esp_timer_get_time() + 50000;
+    int64_t deadline = esp_timer_get_time() + (s_hooked ? 20000 : 17000);
+    if (!s_hooked) {
+        wait_until(deadline);
+        return;
+    }
     while (!s_stop && vsync_now() == seen) {
         if (esp_timer_get_time() >= deadline) {
             return;
@@ -251,50 +231,104 @@ static void wait_scan_settled(void)
     }
 }
 
-/* Copy the decoded frame into the idle panel buffer and hand it to the DPI
-   scan. The buffer now on screen is not written. */
-static int publish(void)
+/* Copy the decoded frame into the idle buffer. Does not flip. */
+static int stage_back(void)
 {
     int back;
     if (s_rgb == 0) {
-        return 0;
+        return -1;
     }
     back = s_which ^ 1;
     if (s_fb[back] == 0) {
         back = s_which;
         if (s_fb[back] == 0) {
-            return 0;
+            return -1;
         }
     } else {
         wait_scan_settled();
         if (s_stop) {
-            return 0;
+            return -1;
         }
     }
     memcpy(s_fb[back], s_rgb, PIXELS * sizeof(uint16_t));
+    return back;
+}
+
+static void flip_to(int back)
+{
+    if (back < 0 || s_fb[back] == 0) {
+        return;
+    }
     present(s_fb[back]);
     s_which = back;
     s_flip_gen = vsync_now();
+}
+
+/* Stage now, flip at due. drop_late skips a frame whose whole slot has
+   already passed, so a late decode cannot strobe two JPEGs back to back. */
+static int publish_at(int64_t due, int drop_late)
+{
+    int back;
+    int64_t period = frame_period_us();
+    back = stage_back();
+    if (back < 0) {
+        return 0;
+    }
+    if (esp_timer_get_time() < due) {
+        wait_until(due);
+    }
+    if (s_stop) {
+        return 0;
+    }
+    if (drop_late && esp_timer_get_time() >= due + period) {
+        return 0;
+    }
+    flip_to(back);
     return 1;
 }
 
 static void splash_task(void *arg)
 {
-    int64_t next;
+    int64_t period = frame_period_us();
     (void)arg;
-    next = esp_timer_get_time();
     while (!s_stop) {
-        int64_t now = esp_timer_get_time();
-        int idx = pick(now - s_t0);
-        if (idx != s_last && decode_jpeg(idx) && publish()) {
-            s_last = idx;
+        int64_t play_at;
+        int i;
+        /* Frame 0 is staged before the clock starts, so the later frames
+           each get a full period to decode instead of skipping on a 30 fps poll. */
+        if (!decode_jpeg(0)) {
+            break;
         }
-        next += FRAME_US;
-        now = esp_timer_get_time();
-        if (next < now) {
-            next = now + FRAME_US;
+        if (!publish_at(esp_timer_get_time(), 0)) {
+            break;
         }
-        wait_until(next);
+        s_last = 0;
+        play_at = esp_timer_get_time();
+        for (i = 1; i < (int)s_nframes && !s_stop; i++) {
+            int64_t due = play_at + (int64_t)i * period;
+            if (!decode_jpeg(i)) {
+                continue;
+            }
+            if (publish_at(due, 1)) {
+                s_last = i;
+            }
+        }
+        if (!s_stop && decode_jpeg(-1)) {
+            int64_t hold_at = play_at + (int64_t)s_nframes * period;
+            if (publish_at(hold_at, 0)) {
+                s_last = -1;
+            }
+        }
+        if (!s_stop) {
+            int64_t end = play_at + (int64_t)s_play + (int64_t)s_hold;
+            if (s_nframes > 0) {
+                int64_t played = play_at + (int64_t)s_nframes * period + (int64_t)s_hold;
+                if (played > end) {
+                    end = played;
+                }
+            }
+            wait_until(end);
+        }
     }
     xSemaphoreGive(s_done);
     vTaskDelete(NULL);
@@ -356,24 +390,30 @@ int splash_open(esp_lcd_panel_handle_t panel, uint16_t *fb0, uint16_t *fb1)
         hook_vsync(0);
         return 0;
     }
-    /* The idle DPI buffer is still the white fill from panel init.
-       Copy the still into both before the first flip, or that flip
-       presents a hard white circle. */
-    if (s_fb[0] != 0) {
-        memcpy(s_fb[0], s_rgb, PIXELS * sizeof(uint16_t));
-    }
-    if (s_fb[1] != 0 && s_fb[1] != s_fb[0]) {
-        memcpy(s_fb[1], s_rgb, PIXELS * sizeof(uint16_t));
-    }
-    if (!publish()) {
-        hook_vsync(0);
-        return 0;
-    }
+    /* Leave the panel black. The caller fades this still up, then plays. */
     s_last = -1;
-    s_t0 = esp_timer_get_time();
     s_have = 1;
-    ESP_LOGI(TAG, "still up jpeg %u frames %u", (unsigned)s_max_jpeg, (unsigned)s_nframes);
+    ESP_LOGI(TAG, "still decoded jpeg %u frames %u hold0 %u",
+             (unsigned)s_max_jpeg, (unsigned)s_nframes, (unsigned)s_hold0);
     return 1;
+}
+
+void splash_note_shown(uint16_t *fb)
+{
+    if (fb != 0 && fb == s_fb[1]) {
+        s_which = 1;
+    } else {
+        s_which = 0;
+    }
+    s_flip_gen = vsync_now();
+}
+
+void splash_dim_still(uint16_t *dst, unsigned mul)
+{
+    if (s_rgb == 0 || dst == 0) {
+        return;
+    }
+    splash_dim(dst, (const uint16_t *)s_rgb, mul);
 }
 
 void splash_play(void)
@@ -390,6 +430,14 @@ void splash_play(void)
         ESP_LOGE(TAG, "task");
         s_task = 0;
     }
+}
+
+uint16_t *splash_shown(void)
+{
+    if (s_which == 1 && s_fb[1] != 0) {
+        return s_fb[1];
+    }
+    return s_fb[0];
 }
 
 void splash_stop(uint16_t *dst)
