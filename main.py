@@ -50,11 +50,12 @@ CAN_INIT_MS = 2000
 LOOP_MS = 5
 FRAME_MIN_MS = 16
 
-# 10 s after the gauges are up, then 20 s after each sweep returns to
-# rest. Live CAN blocks the next auto start. A sweep auto-sweep already
-# started ends when a frame arrives. A single press runs to the end and
-# does not read the bus. A double press inside 320 ms toggles auto-sweep
-# and does not start a sweep.
+# With no CAN, the first auto-sweep starts 10 s after the gauges are up,
+# then 20 s after each run returns to rest. Any received CAN frame turns
+# auto-sweep off, and it does not start again on its own. A frame also
+# ends an auto-sweep that is already running. A single press still runs
+# a bench sweep to the end and does not read the bus. A double press
+# inside 320 ms toggles auto-sweep and does not start a sweep.
 AUTO_SWEEP_BOOT_MS = 10000
 AUTO_SWEEP_IDLE_MS = 20000
 AUTO_SWEEP_DOUBLE_MS = 320
@@ -564,6 +565,19 @@ def toggle_auto_sweep(now=None):
         print("auto-sweep off")
 
 
+def note_can_input():
+    """Any received frame turns auto-sweep off until a double press.
+
+    A live window only blocks the next start. After the bus goes quiet
+    the idle timer would arm another cycle. One frame latches it off.
+    """
+    global _auto_sweep_enabled
+    if not _auto_sweep_enabled:
+        return
+    _auto_sweep_enabled = False
+    print("auto-sweep off")
+
+
 def _begin_button_sweep(sweep, now=None):
     """Single press. Live CAN does not cut this run."""
     global _auto_sweep_run
@@ -594,8 +608,10 @@ def auto_sweep_due(now, present_t0, active, can_live, boot_armed, idle_since, en
     """Return (start, boot_armed, idle_since).
 
     present_t0 is the first paint, not power-on. active suppresses a
-    start. can_live suppresses every auto start. After any sweep,
-    idle_since counts 20 s of rest.
+    start. can_live suppresses a start while a frame is still inside the
+    fault window. enabled is the latch: any received frame clears it, and
+    a double press is what sets it again. After any sweep, idle_since
+    counts 20 s of rest.
     """
     if not enabled:
         return False, False, None
@@ -775,12 +791,17 @@ def pull_frames(bus, values):
         can_id, data = _payload(msg)
         if data is None:
             break
-        decoded = decode_frame(can_id, data)
+        n += 1
+        if n == 1:
+            note_can_input()
+        try:
+            decoded = decode_frame(can_id, data)
+        except Exception:
+            decoded = None
         if decoded is not None:
             values[decoded[0]] = decoded[1]
         if can_id == ID_RPM and len(data) >= 5:
             values["brk"] = 1.0 if (data[4] & 0x01) else 0.0
-        n += 1
     return n
 
 

@@ -214,15 +214,41 @@ class _OneFrame(object):
         return (0x158, False, False, 2, bytes((0x03, 0xE8)))
 
 
-def _check_sweep_loop():
-    """The desk loop died here: sweep.active made main() read a local.
+class _QuietBus(object):
+    def any(self, *_args):
+        return False
 
-    Auto-sweep must still end on a live frame. A single press must run
-    to the end without that cut. A double press only toggles the flag.
+    def recv(self, *_args, **_kwargs):
+        return None
+
+
+class _UnknownFrame(object):
+    """A frame that is not a gauge ID. It is still CAN input."""
+
+    def __init__(self):
+        self.left = 1
+
+    def any(self, *_args):
+        return self.left > 0
+
+    def recv(self, *_args, **_kwargs):
+        if self.left <= 0:
+            return None
+        self.left -= 1
+        return (0x001, False, False, 1, bytes((0x00,)))
+
+
+def _check_sweep_loop():
+    """Auto-sweep ends on a frame and stays off. A press still runs.
+
+    main() must keep _auto_sweep_run global. The assignment that clears
+    it when a sweep ends is what made the desk loop raise UnboundLocalError.
     """
     code = sniffer.main.__code__
     if "_auto_sweep_run" in code.co_varnames:
         raise SystemExit("main() treats _auto_sweep_run as a local")
+    if "_auto_sweep_enabled" in code.co_varnames:
+        raise SystemExit("main() treats _auto_sweep_enabled as a local")
 
     saved_run = sniffer._auto_sweep_run
     saved_enabled = sniffer._auto_sweep_enabled
@@ -230,6 +256,8 @@ def _check_sweep_loop():
         sniffer._auto_sweep_run = False
         sniffer._auto_sweep_enabled = True
         values = {"spd": 0.0, "rpm": 800.0, "tps": 0.0, "clt": 70.0, "brk": 0.0}
+        if sniffer.pull_frames(_QuietBus(), values) != 0 or not sniffer._auto_sweep_enabled:
+            raise SystemExit("a quiet bus turned auto-sweep off")
 
         auto = sniffer.Sweep()
         sniffer._begin_auto_sweep(auto, 1000)
@@ -240,17 +268,23 @@ def _check_sweep_loop():
             sniffer._cut_auto_sweep(auto, _OneFrame(), values, 1000, 0)
         if auto.active or sniffer._auto_sweep_run:
             raise SystemExit("live CAN left the auto-sweep running")
+        if sniffer._auto_sweep_enabled:
+            raise SystemExit("a CAN frame left auto-sweep enabled")
         if abs(values.get("spd", 0) - 10.0) > 0.01:
             raise SystemExit("auto-sweep cut did not take the CAN frame")
+        due, _armed, _idle = sniffer.auto_sweep_due(
+            100000, 0, False, False, True, None, sniffer._auto_sweep_enabled
+        )
+        if due:
+            raise SystemExit("auto-sweep started again after CAN went quiet")
 
         button = sniffer.Sweep()
         sniffer._begin_button_sweep(button, 2000)
         if not button.active or sniffer._auto_sweep_run:
             raise SystemExit("single press did not start an uncut sweep")
         before = dict(values)
-        if button.active and sniffer._auto_sweep_run:
-            sniffer._cut_auto_sweep(button, _OneFrame(), values, 2000, 2000)
-        if not button.active or values != before:
+        held = sniffer._cut_auto_sweep(button, _OneFrame(), values, 2000, 2000)
+        if not button.active or values != before or held != 2000:
             raise SystemExit("CAN cut a single-press sweep")
         if not button.step(2000, values):
             raise SystemExit("single-press sweep did not step")
@@ -259,13 +293,25 @@ def _check_sweep_loop():
 
         started = button._t0
         sniffer.toggle_auto_sweep(0)
-        if sniffer._auto_sweep_enabled:
-            raise SystemExit("double press did not turn auto-sweep off")
+        if not sniffer._auto_sweep_enabled:
+            raise SystemExit("double press did not turn auto-sweep back on")
         if not button.active or button._t0 != started:
             raise SystemExit("double press started or stopped a sweep")
+        due, armed, idle = sniffer.auto_sweep_due(0, 0, False, False, False, None, True)
+        if due:
+            raise SystemExit("turning auto-sweep on started a sweep immediately")
+        due, _armed, _idle = sniffer.auto_sweep_due(20000, 0, False, False, armed, idle, True)
+        if not due:
+            raise SystemExit("auto-sweep did not arm 20 s after it was turned back on")
+        sniffer.pull_frames(_UnknownFrame(), {})
+        if sniffer._auto_sweep_enabled:
+            raise SystemExit("a later CAN frame left auto-sweep on")
         sniffer.toggle_auto_sweep(0)
         if not sniffer._auto_sweep_enabled:
-            raise SystemExit("second double press did not turn auto-sweep on")
+            raise SystemExit("double press did not turn auto-sweep on after the later frame")
+        sniffer.toggle_auto_sweep(0)
+        if sniffer._auto_sweep_enabled:
+            raise SystemExit("double press did not turn auto-sweep off")
     finally:
         sniffer._auto_sweep_run = saved_run
         sniffer._auto_sweep_enabled = saved_enabled

@@ -24,6 +24,7 @@ A desk flash writes these two files and no others:
 or `ota_client.py`.
 
 With no CAN frames, auto-sweep starts 10 seconds after the gauges are
-up, then again 20 seconds after each run returns to rest. Live CAN
-blocks the next auto start. `preview/gauge_band_128.png` is the 80 km/h
-hold of that sweep, at the panel's 128×128 pixels.
+up, then again 20 seconds after each run returns to rest. Any received
+CAN frame turns auto-sweep off until a double press turns it back on.
+A single press still runs a bench sweep to the end. `preview/gauge_band_128.png`
+is the 80 km/h hold of that sweep, at the panel's 128×128 pixels.
