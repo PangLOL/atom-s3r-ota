@@ -77,6 +77,7 @@ static float s_tip_fx;
 static float s_tip_fy;
 static int s_tip_on;
 static uint8_t *s_sprite;
+static uint8_t *s_glow;
 static uint16_t *s_dig_out;
 static int s_sp_x;
 static int s_sp_y;
@@ -513,6 +514,78 @@ static int ppa_blend_rect(const void *bg, uint32_t bg_w, uint32_t bg_h,
     return 1;
 }
 
+/* A partial white sample is the glow skirt. It is added onto the scene,
+   not source-over'd, so the tiles stay visible under the light. */
+static int pix_is_glow(const uint8_t *p)
+{
+    unsigned a = p[4];
+    return a > 0u && a < 255u && p[5] > 250u && p[6] > 250u && p[7] > 250u;
+}
+
+static void stamp_glow(const uint8_t *pix, unsigned n, int ox)
+{
+    unsigned i;
+    if (s_glow == 0 || pix == 0) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int x;
+        int y;
+        unsigned sum;
+        size_t o;
+        if (!pix_is_glow(pix)) {
+            pix += 8;
+            continue;
+        }
+        x = (int)rd16(pix) + ox - s_sp_x;
+        y = (int)rd16(pix + 2) - s_sp_y;
+        pix += 8;
+        if ((unsigned)x >= (unsigned)s_sp_w || (unsigned)y >= (unsigned)s_sp_h) {
+            continue;
+        }
+        o = (size_t)y * (size_t)s_sp_w + (size_t)x;
+        sum = (unsigned)s_glow[o] + (unsigned)pix[-4];
+        s_glow[o] = (uint8_t)(sum > 255u ? 255u : sum);
+    }
+}
+
+static void add_glow(uint16_t *fb)
+{
+    int y;
+    if (s_glow == 0 || fb == 0 || s_sp_w <= 0) {
+        return;
+    }
+    for (y = 0; y < s_sp_h; y++) {
+        int x;
+        const uint8_t *row = s_glow + (size_t)y * (size_t)s_sp_w;
+        uint16_t *dst = fb + (size_t)(s_sp_y + y) * FACE_W + (size_t)s_sp_x;
+        for (x = 0; x < s_sp_w; x++) {
+            unsigned a = row[x];
+            unsigned r;
+            unsigned g;
+            unsigned b;
+            uint16_t c;
+            if (a == 0u) {
+                continue;
+            }
+            c = dst[x];
+            r = (unsigned)(c >> 11) + (31u * a + 127u) / 255u;
+            g = (unsigned)((c >> 5) & 63u) + (63u * a + 127u) / 255u;
+            b = (unsigned)(c & 31u) + (31u * a + 127u) / 255u;
+            if (r > 31u) {
+                r = 31u;
+            }
+            if (g > 63u) {
+                g = 63u;
+            }
+            if (b > 31u) {
+                b = 31u;
+            }
+            dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
 static uint32_t over_bgra(uint32_t dst, uint32_t src)
 {
     unsigned sa = src >> 24;
@@ -656,8 +729,14 @@ static int bake_runs(const uint8_t *pix, unsigned n, glyph_run_t **out_runs, uin
     s_sort_pix = pix;
     qsort(idx, n, sizeof(unsigned), cmp_pix_idx);
     for (i = 0; i < n; i++) {
-        unsigned x = rd16(pix + idx[i] * 8u);
-        unsigned y = rd16(pix + idx[i] * 8u + 2u);
+        const uint8_t *p = pix + idx[i] * 8u;
+        unsigned x;
+        unsigned y;
+        if (pix_is_glow(p)) {
+            continue;
+        }
+        x = rd16(p);
+        y = rd16(p + 2);
         if (y == prev_y && x == prev_x) {
             /* Duplicate sample. Composite it into the pixel already counted. */
         } else if (y != prev_y || x != prev_x + 1u) {
@@ -668,6 +747,13 @@ static int bake_runs(const uint8_t *pix, unsigned n, glyph_run_t **out_runs, uin
         }
         prev_x = x;
         prev_y = y;
+    }
+    if (runs_n == 0 || cols_n == 0) {
+        free(idx);
+        *out_runs = 0;
+        *out_cols = 0;
+        *out_nr = 0;
+        return 1;
     }
     runs = heap_caps_malloc((size_t)runs_n * sizeof(glyph_run_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (runs == 0) {
@@ -684,9 +770,15 @@ static int bake_runs(const uint8_t *pix, unsigned n, glyph_run_t **out_runs, uin
     prev_y = 0xFFFFFFFFu;
     for (i = 0; i < n; i++) {
         const uint8_t *p = pix + idx[i] * 8u;
-        unsigned x = rd16(p);
-        unsigned y = rd16(p + 2);
-        uint32_t src = (uint32_t)p[7] | ((uint32_t)p[6] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[4] << 24);
+        unsigned x;
+        unsigned y;
+        uint32_t src;
+        if (pix_is_glow(p)) {
+            continue;
+        }
+        x = rd16(p);
+        y = rd16(p + 2);
+        src = (uint32_t)p[7] | ((uint32_t)p[6] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[4] << 24);
         if (ri == 0 || y != prev_y || x > prev_x + 1u) {
             if (ri >= runs_n || ci >= cols_n) {
                 free(idx);
@@ -846,6 +938,7 @@ static void build_sprite(void)
         s_sprite = psram(bytes * 4u);
     }
     s_dig_out = psram((bytes * 2u + 63u) & ~(size_t)63u);
+    s_glow = psram(bytes);
     if (s_sprite == 0 || s_dig_out == 0) {
         s_sp_w = 0;
         s_sp_h = 0;
@@ -878,12 +971,21 @@ static void plot_sprite(const uint8_t *pix, unsigned n, int ox)
         uint32_t src;
         uint32_t *dst;
         if ((unsigned)x < (unsigned)s_sp_w && (unsigned)y < (unsigned)s_sp_h) {
-            dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
-            src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
-            if (*dst == 0u || (src >> 24) == 255u) {
-                *dst = src;
+            if (pix_is_glow(pix)) {
+                unsigned sum;
+                size_t o = (size_t)y * (size_t)s_sp_w + (size_t)x;
+                if (s_glow) {
+                    sum = (unsigned)s_glow[o] + (unsigned)pix[4];
+                    s_glow[o] = (uint8_t)(sum > 255u ? 255u : sum);
+                }
             } else {
-                *dst = over_bgra(*dst, src);
+                dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
+                src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
+                if (*dst == 0u || (src >> 24) == 255u) {
+                    *dst = src;
+                } else {
+                    *dst = over_bgra(*dst, src);
+                }
             }
         }
         pix += 8;
@@ -912,6 +1014,16 @@ static void write_digit(int place, int dig, int clear)
         dst = (uint32_t *)(s_sprite + ((size_t)y * (size_t)s_sp_w + (size_t)x) * 4u);
         if (clear) {
             *dst = 0;
+            if (s_glow) {
+                s_glow[(size_t)y * (size_t)s_sp_w + (size_t)x] = 0;
+            }
+        } else if (pix_is_glow(pix)) {
+            unsigned sum;
+            size_t o = (size_t)y * (size_t)s_sp_w + (size_t)x;
+            if (s_glow) {
+                sum = (unsigned)s_glow[o] + (unsigned)pix[4];
+                s_glow[o] = (uint8_t)(sum > 255u ? 255u : sum);
+            }
         } else {
             src = (uint32_t)pix[7] | ((uint32_t)pix[6] << 8) | ((uint32_t)pix[5] << 16) | ((uint32_t)pix[4] << 24);
             if (*dst == 0u || (src >> 24) == 255u) {
@@ -940,6 +1052,9 @@ static void rebuild_reels(int d0, int d1, int d2)
     /* Digits overlap each other and KM/H, so clear the readout and draw
        it once, back to front. */
     memset(s_sprite, 0, (size_t)s_sp_w * (size_t)s_sp_h * 4u);
+    if (s_glow) {
+        memset(s_glow, 0, (size_t)s_sp_w * (size_t)s_sp_h);
+    }
     if (s_runs_ready) {
         for (i = 0; i < 3; i++) {
             if (next[i] >= 0 && next[i] <= 9) {
@@ -947,6 +1062,12 @@ static void rebuild_reels(int d0, int d1, int d2)
             }
         }
         blit_runs(s_krun, s_krun_n, s_kcol, 0);
+        for (i = 0; i < 3; i++) {
+            if (next[i] >= 0 && next[i] <= 9) {
+                stamp_glow(s_digits[next[i]], s_digit_n[next[i]], i * 65);
+            }
+        }
+        stamp_glow(s_kmh, s_kmh_n, 0);
     } else {
         for (i = 0; i < 3; i++) {
             if (next[i] >= 0 && next[i] <= 9) {
@@ -1725,6 +1846,7 @@ static void paint_digits(uint16_t *fb, int kmh)
     }
     if (s_sprite == 0 || s_dig_out == 0 || s_blend == 0) {
         blit_sprite(fb);
+        add_glow(fb);
         return;
     }
     scratch_bytes = ((uint32_t)s_sp_w * (uint32_t)s_sp_h * 2u + 63u) & ~63u;
@@ -1734,6 +1856,7 @@ static void paint_digits(uint16_t *fb, int kmh)
                         s_dig_out, (uint32_t)s_sp_w, (uint32_t)s_sp_h, scratch_bytes,
                         0, 0, 0)) {
         blit_sprite(fb);
+        add_glow(fb);
         return;
     }
     {
@@ -1744,6 +1867,7 @@ static void paint_digits(uint16_t *fb, int kmh)
                    (size_t)s_sp_w * sizeof(uint16_t));
         }
     }
+    add_glow(fb);
 }
 
 static int face_kmh(float spd_kmh)
@@ -1956,6 +2080,7 @@ void face_blend_end(uint16_t *fb, float spd_kmh)
     if (s_digit_phase == 2) {
         ppa_wait();
         copy_digits(fb);
+        add_glow(fb);
     } else {
         paint_digits(fb, s_out_kmh);
     }
