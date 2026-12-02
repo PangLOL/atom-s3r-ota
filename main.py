@@ -26,9 +26,12 @@ the full-screen clear and the second canvas flush are skipped: gauges
 repaint y 103-127 themselves. The every-two-seconds line keeps the V14
 fields and adds hud, sonic, rings, shift, and full. total stays
 compose+stamp+push so it compares with V12 and V14. If the USB CDC cannot
-take the line, the print is skipped and the counters stay, so a host that
-is not reading cannot stall the loop. The face button (BtnA / Btn /
-BtnPWR only) is polled through compose, blits, flushes, and OTA checks.
+take the next byte, the print is skipped and the counters stay. A poll
+that means one free byte is not room for a whole line: the rest of that
+write blocks in the CDC buffer, Windows surprise-removes the device, and
+the watchdog is not fed while the write waits. A missing poll skips the
+line too. The face button (BtnA / Btn / BtnPWR only) is polled through
+compose, blits, flushes, and OTA checks.
 The OTA client stays, on its existing schedule; its HTTP fetch cannot
 block forever. A machine.WDT is armed after the first heavy alloc, fed
 from the loop, and not used as a routine reboot. This file is version 15.
@@ -125,7 +128,10 @@ FRAME_MIN_MS = 16
 # is one slice of about GC_SLICE_US and then returns. Later bytecode and
 # the ESP32 event poll continue that same cycle, at least 12 ms apart.
 # An allocation that finds no free block, or this threshold, finishes
-# the rest of the cycle inside the call. That finish is a full stall.
+# the rest of the cycle inside the call. That finish is a full stall:
+# the watchdog is not fed, the last frame holds, and the task watchdog
+# reboots into the splash. The minute room-maker must not re-enable
+# automatic collection to force it. It slices and feeds instead.
 GC_AUTO_BYTES = 3072 * 1024
 # After the present, one slice runs only when the 33 ms frame still has
 # this much leftover. The margin covers the call and a slice that runs
@@ -136,6 +142,11 @@ GC_SLICE_MARGIN_US = 2000
 # Longer than one slice: the call finished a cycle (threshold or no
 # free block). Logged without reading the heap.
 GC_SLICE_STALL_US = 20000
+# Burst used when the per-frame slices have not left a 16-byte hole.
+# Each step is one explicit slice with a watchdog feed. 24 slices at
+# about 3 ms is a long sweep and still far under the shortest watchdog.
+GC_ROOM_SLICES = 24
+GC_ROOM_BUDGET_US = 150000
 # A full 128x103 RGB565 push is about 26 KB. 800 ms is well past a slow
 # SPI transfer and still shorter than the 30 s watchdog. The driver call
 # itself has no timeout; this bound is the one the handoff waits on.
@@ -1297,9 +1308,11 @@ def _call_panel(fn):
     """Run one driver call on this thread. Record how long it took.
 
     The call is not preempted: a C transfer that never returns cannot be
-    cut short from Python. PUSH_TIMEOUT_MS is the point at which a finished
-    call is reported as slow, and the budget the next method is still
-    allowed to use. The edge latch is armed only around fn itself.
+    cut short from Python, and the watchdog cannot be fed until it
+    returns. The feed on the way in starts that window at the call.
+    PUSH_TIMEOUT_MS is the point at which a finished call is reported as
+    slow, and the budget the next method is still allowed to use. The
+    edge latch is armed only around fn itself.
     """
     global _PANEL_ERR, _PANEL_MS, _PANEL_US, _PANEL_BEFORE, _PANEL_LO
     before = _PANEL_IDLE
@@ -1312,6 +1325,8 @@ def _call_panel(fn):
             _edge_prepare(mem)
         else:
             _BUS["edges"] = (-1, -1, -1)
+    _feed_wdt()
+    _phase("push")
     try:
         t_ms = time.ticks_ms()
     except Exception:
@@ -1343,6 +1358,7 @@ def _call_panel(fn):
     _PANEL_US = raw_us
     _PANEL_BEFORE = before
     _PANEL_LO = lo
+    _feed_wdt()
 
 
 # Reused across pushes. A new tuple here would be garbage every present.
@@ -1379,6 +1395,7 @@ def _push_strips(lcd, window, vw, th, how):
     raw = _strip_buf(step * vw * 2)
     y = 0
     while y < th:
+        _feed_wdt()
         h = th - y
         if h > step:
             h = step
@@ -2095,7 +2112,11 @@ _SCENERY_KIND = None
 _blit_stamp_viper = None
 _blit_stamp_clip_viper = None
 # 0 unknown, 1 poll has reported writable, 2 this port has no poll.
+# State 2 skips the write. A port that cannot prove room must not print:
+# the old fail-open wrote anyway and blocked in the USB CDC buffer.
 _STDOUT_POLL = 0
+# Real stream under the non-blocking guard. None until main() installs it.
+_STDOUT_SINK = None
 # Flash quiet. tools/flash_com6.py writes FLASH_PREAMBLE between frames.
 # The loop answers FLASH_ACK once, then drops every later print so raw
 # REPL paste is not mixed with timing, brk, pause, or auto-sweep lines.
@@ -2108,19 +2129,43 @@ _FLASH_POLL_DEAD = False
 
 
 def _stdout_can_write():
-    """True when a short print should not block on a full USB CDC buffer.
+    """True when at least one byte can enter the USB CDC buffer.
 
     MicroPython's stream poll is ioctl(3, 4): MP_STREAM_POLL / POLL_WR.
-    A missing ioctl keeps the V14 print. A zero result is trusted only
-    after one poll has come back writable, so a port that always returns
-    0 still prints. Counters stay put when this returns False.
+    That bit means one free byte, not a whole line. A missing ioctl, an
+    error, or a zero before any writable poll used to print anyway. The
+    write then blocked in the CDC buffer: Windows logged the device
+    missing on the bus, and the watchdog was not fed. Those cases skip.
+    A miss backs off for a quarter second so the frame loop does not
+    poll the USB driver thirty times a second. Counters stay put when
+    this returns False. The byte-at-a-time guard does not use this hold.
     """
-    global _STDOUT_POLL
+    global _STDOUT_RETRY_AT
+    now_fn = getattr(time, "ticks_ms", None)
+    now = now_fn() if now_fn is not None else 0
+    if _stdout_retry_wait(now):
+        return False
     _brk_enter("cdc")
     try:
-        return _stdout_can_write_body()
+        ok = _stdout_can_write_body()
     finally:
         _brk_exit()
+    if ok:
+        _STDOUT_RETRY_AT = 0
+    else:
+        try:
+            _STDOUT_RETRY_AT = time.ticks_add(now, 250)
+        except Exception:
+            _STDOUT_RETRY_AT = now + 250
+    return ok
+
+
+def _stdout_stream():
+    """Stream the poll and the guard write against. Not the guard itself."""
+    sink = _STDOUT_SINK
+    if sink is not None:
+        return sink
+    return sys.stdout
 
 
 def _stdout_can_write_body():
@@ -2128,32 +2173,107 @@ def _stdout_can_write_body():
     if _SERIAL_QUIET:
         return False
     if _STDOUT_POLL == 2:
-        return True
+        return False
     try:
-        import sys
-        out = sys.stdout
+        out = _stdout_stream()
         ioctl = getattr(out, "ioctl", None)
         if ioctl is None:
             buf = getattr(out, "buffer", None)
             ioctl = getattr(buf, "ioctl", None) if buf is not None else None
         if ioctl is None:
             _STDOUT_POLL = 2
-            return True
+            return False
         got = ioctl(3, 4)
     except Exception:
-        _STDOUT_POLL = 2
-        return True
+        return False
     ready = False
     try:
         if got is not None and (int(got) & 4) != 0:
             ready = True
     except Exception:
-        _STDOUT_POLL = 2
-        return True
+        return False
     if ready:
         _STDOUT_POLL = 1
         return True
-    if _STDOUT_POLL == 1:
+    return False
+
+
+class _CdcGuard(object):
+    """stdout that never blocks the loop on a full USB CDC buffer.
+
+    print() hands over the whole line. A writable poll only promises one
+    byte, so each byte is polled again. Bytes that will not fit are
+    dropped. write() still returns the full length so print() does not
+    retry or raise. The flash ack does not use this path.
+    """
+
+    _cdc_guard = True
+
+    def write(self, data):
+        if not data:
+            return 0
+        n = len(data)
+        if _SERIAL_QUIET:
+            return n
+        sink = _STDOUT_SINK
+        if sink is None:
+            return n
+        i = 0
+        fed = 0
+        while i < n:
+            if not _stdout_can_write_body():
+                break
+            piece = data[i:i + 1]
+            try:
+                wrote = sink.write(piece)
+            except Exception:
+                break
+            if isinstance(wrote, int) and wrote <= 0:
+                break
+            step = wrote if isinstance(wrote, int) and wrote > 0 else 1
+            if step > n - i:
+                step = n - i
+            i += step
+            fed += step
+            if fed >= 32:
+                _feed_wdt()
+                fed = 0
+        if i:
+            _feed_wdt()
+        return n
+
+    def flush(self):
+        return None
+
+
+def _install_cdc_guard():
+    """Send later prints through _CdcGuard. One install, at the start of main."""
+    global _STDOUT_SINK, _STDOUT_POLL, _STDOUT_RETRY_AT
+    cur = sys.stdout
+    if getattr(cur, "_cdc_guard", False):
+        return
+    _STDOUT_SINK = cur
+    _STDOUT_POLL = 0
+    _STDOUT_RETRY_AT = 0
+    try:
+        sys.stdout = _CdcGuard()
+    except Exception:
+        _STDOUT_SINK = None
+
+
+def _cdc_write_raw(text):
+    """One write to the real stream. The flash tool is reading, so this may block."""
+    sink = _STDOUT_SINK
+    if sink is None:
+        sink = sys.stdout
+        if getattr(sink, "_cdc_guard", False):
+            return False
+    try:
+        sink.write(text)
+        flush = getattr(sink, "flush", None)
+        if flush is not None:
+            flush()
+    except Exception:
         return False
     return True
 
@@ -2163,7 +2283,9 @@ def _enter_flash_quiet():
     global _SERIAL_QUIET
     if _SERIAL_QUIET:
         return
-    print(FLASH_ACK)
+    # Straight to the sink. The guard would drop the ack when the poll
+    # cannot prove room, and the flash tool waits for this line.
+    _cdc_write_raw(FLASH_ACK + "\n")
     _SERIAL_QUIET = True
     try:
         import sys
@@ -2294,6 +2416,93 @@ def _init_wdt():
             return
         except Exception:
             _WDT = None
+
+
+# Last stage written into RTC memory. A task-watchdog reset keeps that
+# RAM, and the 9 s USB gap swallows the ROM banner, so the next boot
+# prints it. Power-on clears it. Names stay short and ascii.
+_PHASE = "boot"
+_STDOUT_RETRY_AT = 0
+
+
+def _rtc():
+    try:
+        import machine
+        return machine.RTC()
+    except Exception:
+        return None
+
+
+def _phase(name):
+    """Remember the stage we are about to enter. A hang leaves this behind."""
+    global _PHASE
+    if not name:
+        name = "na"
+    _PHASE = name
+    rtc = _rtc()
+    if rtc is None:
+        return
+    try:
+        rtc.memory(name.encode("ascii")[:16])
+    except Exception:
+        pass
+
+
+def _phase_read():
+    rtc = _rtc()
+    if rtc is None:
+        return "na"
+    try:
+        data = rtc.memory()
+    except Exception:
+        return "na"
+    if not data:
+        return "none"
+    try:
+        text = data.decode("ascii").strip()
+    except Exception:
+        return "bad"
+    if not text:
+        return "none"
+    return text[:16]
+
+
+def _reset_cause_text():
+    """WDT, power, hard, soft, or a numeric code. na when machine is absent."""
+    try:
+        import machine
+    except Exception:
+        return "na"
+    try:
+        cause = machine.reset_cause()
+    except Exception:
+        return "na"
+    for attr, name in (
+        ("PWRON_RESET", "power"),
+        ("HARD_RESET", "hard"),
+        ("WDT_RESET", "wdt"),
+        ("DEEPSLEEP_RESET", "deepsleep"),
+        ("SOFT_RESET", "soft"),
+    ):
+        val = getattr(machine, attr, None)
+        if val is not None and cause == val:
+            return name
+    try:
+        return "c%d" % int(cause)
+    except Exception:
+        return "na"
+
+
+def _report_last_reset():
+    """One short line on the real stream. The guard must not drop it."""
+    _cdc_write_raw("rst %s phase %s\n" % (_reset_cause_text(), _phase_read()))
+
+
+def _stdout_retry_wait(now):
+    at = _STDOUT_RETRY_AT
+    if not at:
+        return False
+    return _ms_diff(at, now) > 0
 
 
 def _arm_socket_timeout(seconds):
@@ -3438,11 +3647,18 @@ def _install_pause_gc():
             # returns before the sweep has freed anything. A short call
             # is one slice and is not logged. A long call finished the
             # cycle; the line records the time and not a heap sample.
+            # Feed on both sides. A slice returns in a few milliseconds.
+            # The stall that used to outlast the watchdog was the
+            # allocator finishing the cycle with automatic collection on,
+            # which does not go through this wrapper.
+            _feed_wdt()
+            _phase("gc")
             t0 = _mono_us()
             try:
                 return orig()
             finally:
                 dur = _us_diff(_mono_us(), t0)
+                _feed_wdt()
                 if dur < 0:
                     dur = 0
                 if dur >= GC_SLICE_STALL_US:
@@ -3524,61 +3740,78 @@ def gc_slice_room(spent_us, quantum_us=None):
     return (quantum_us - spent_us) >= (GC_SLICE_US + GC_SLICE_MARGIN_US)
 
 
+def _gc_hole():
+    """True when 16 bytes allocate without a collection.
+
+    Caller keeps automatic collection off. A failed alloc then returns
+    at once. With it on, this same alloc finishes the rest of the cycle
+    inside the call and the task watchdog can reboot the board.
+    """
+    try:
+        block = bytearray(16)
+    except Exception:
+        return False
+    del block
+    return True
+
+
+def _gc_keep_off():
+    try:
+        import gc
+    except Exception:
+        return
+    dis = getattr(gc, "disable", None)
+    if dis is None:
+        return
+    try:
+        dis()
+    except Exception:
+        pass
+
+
 def _gc_make_room():
-    """Free a 16-byte block when the sliced collector has fallen behind.
+    """Free a 16-byte block with explicit slices. Feed the watchdog between them.
 
     gc.disable() makes a failed alloc return at once, with no collect.
     The loop used to catch that MemoryError, feed the watchdog, and try
     the same alloc again, so the last frame stayed on the panel and the
-    serial line repeated once a second. A few slices run first. The
-    16-byte probe then finishes the cycle if no block was freed, because
-    automatic collection is on for that one call. It is turned back off
-    so a present does not take a surprise full sweep.
+    serial line repeated once a second. Turning collection back on and
+    allocating finished that cycle in one stall instead: last frame held,
+    panel went dark, boot splash, ring count restarted. Slices stay
+    explicit. The probe runs while collection is still off. Per-frame
+    slices that have not left a hole get this burst, one slice at a time.
     """
     try:
         import gc
     except Exception:
         return False
-    en = getattr(gc, "enable", None)
-    dis = getattr(gc, "disable", None)
-    isen = getattr(gc, "isenabled", None)
-    was_on = True
-    if isen is not None:
-        try:
-            was_on = bool(isen())
-        except Exception:
-            was_on = True
-    if en is not None:
-        try:
-            en()
-        except Exception:
-            pass
+    _gc_keep_off()
+    t0 = _mono_us()
     i = 0
-    while i < 8:
+    ok = False
+    while i < GC_ROOM_SLICES:
         _feed_wdt()
+        _phase("gc")
         try:
             gc.collect()
         except Exception:
             break
         i += 1
-    ok = False
-    try:
-        block = bytearray(16)
-        ok = True
-        del block
-    except Exception:
-        ok = False
-    if was_on:
-        if en is not None:
-            try:
-                en()
-            except Exception:
-                pass
-    elif dis is not None:
+        if _gc_hole():
+            ok = True
+            break
+        if _us_diff(_mono_us(), t0) >= GC_ROOM_BUDGET_US:
+            break
+    if ok:
+        # The probe block is garbage until a slice sweeps it. One more
+        # slice puts that hole back before the frame allocates for real.
+        _feed_wdt()
         try:
-            dis()
+            gc.collect()
         except Exception:
             pass
+    _feed_wdt()
+    _gc_keep_off()
     return ok
 
 
@@ -3690,8 +3923,10 @@ def live_can(bus, last_rx_ms, now):
     return gap <= WATCHDOG_MS
 
 
-# Off-vehicle only. 10 s after the first present, then 20 s after each
-# sweep returns to rest. Never while a sweep is running or CAN is live.
+# On after boot. 10 s after the first present, then 20 s after each
+# sweep returns to rest. A live CAN bus blocks the next auto start, and
+# a sweep this path already started ends when a frame arrives. A single
+# press is a separate run and is not cut.
 AUTO_SWEEP_BOOT_MS = 10000
 AUTO_SWEEP_IDLE_MS = 20000
 # Two face-button clicks inside this window toggle auto-sweep. 320 ms is
@@ -3699,9 +3934,11 @@ AUTO_SWEEP_IDLE_MS = 20000
 # around 150–300 ms) and short enough that a single press still starts
 # the bench sweep before its first stage is noticeable.
 AUTO_SWEEP_DOUBLE_MS = 320
-# Off until a double press turns it on. A desk or a car must not start
-# the bench sweep by itself.
-_auto_sweep_enabled = False
+# Desk default. A double press turns it off. Live CAN, not this flag,
+# is what keeps the bench sweep off the road.
+_auto_sweep_enabled = True
+# True only while the running sweep was started by auto-sweep.
+_auto_sweep_run = False
 
 
 def toggle_auto_sweep(now=None):
@@ -3712,6 +3949,46 @@ def toggle_auto_sweep(now=None):
         print("auto-sweep on")
     else:
         print("auto-sweep off")
+
+
+def _begin_button_sweep(sweep, now=None):
+    """Single press. Live CAN does not cut this run."""
+    global _auto_sweep_run
+    _auto_sweep_run = False
+    if now is None:
+        now = time.ticks_ms()
+    sweep.start(now)
+
+
+def _begin_auto_sweep(sweep, now):
+    """Mark the run so a later live frame can end it."""
+    global _auto_sweep_run
+    _auto_sweep_run = True
+    sweep.start(now)
+
+
+def _cut_auto_sweep(sweep, bus, values, now, last_rx_ms):
+    """Drain CAN during an auto sweep. One live frame ends that sweep.
+
+    Returns last_rx_ms. A single-press sweep leaves this on the first
+    line, so the bus stays unread until that run finishes. The drain
+    uses the same zero-timeout path as the idle loop.
+    """
+    global _auto_sweep_run
+    if not _auto_sweep_run or sweep is None or not sweep.active:
+        return last_rx_ms
+    nrx = 0
+    try:
+        if bus is not None:
+            nrx = pull_frames(bus, values, now)
+    except Exception:
+        _CAN_TEL["err"] += 1
+    if nrx:
+        last_rx_ms = now
+    if live_can(bus, last_rx_ms, now):
+        sweep.active = False
+        _auto_sweep_run = False
+    return last_rx_ms
 
 
 def auto_sweep_due(now, present_t0, active, can_live, boot_armed, idle_since, enabled=True):
@@ -5581,6 +5858,9 @@ class Sprite:
         self._ring_got = 0
         self.anim_tag = "idle"
         self._run_pending = None
+        # A later failed present must not paint scenery over this frame.
+        self._good_present = False
+        self._paint_sonic_ok = True
         self.anim_i = 0
         self.anim_accum = 0
         self.idle_wait = 0
@@ -7227,6 +7507,9 @@ class Sprite:
                     self._emit_place(out, key, x0, y0, fr.w, fr.h, fr, 0, "rings")
                 si += 1
         frames = self._cycle_frames(self.anim_tag)
+        if not frames:
+            # A bad tag must not present scenery with the character omitted.
+            frames = self._cycle_frames("idle")
         if frames:
             fr = frames[self.anim_i % len(frames)]
             x0 = int(SONIC_FEET_DEST_X - fr.origin_x)
@@ -7952,34 +8235,46 @@ class Sprite:
         hud_us = 0
         sonic_us = 0
         rings_us = 0
+        # One bad sparkle used to abort this loop after compose had already
+        # erased Sonic. The fallback then painted that scenery onto the
+        # panel. Skip the bad stamp and keep going.
+        sonic_planned = False
+        sonic_drew = False
         for p in places:
             kind = p[7]
             if kind != "sonic" and kind != "hud" and kind != "rings":
                 kind = "rings"
+            if p[0] == "sonic" or kind == "sonic":
+                sonic_planned = True
             ts = _mono_us()
             _brk_enter(kind)
             try:
-                fr = p[5]
-                if fr.nruns and hasattr(gh, "stamp_runs"):
-                    if p[6] > 0:
-                        pairs = _tint_pair_bytes(self.pack, fr, p[6])
+                try:
+                    fr = p[5]
+                    if fr.nruns and hasattr(gh, "stamp_runs"):
+                        if p[6] > 0:
+                            pairs = _tint_pair_bytes(self.pack, fr, p[6])
+                        else:
+                            pal_id = fr.pal_id
+                            if pal_id < 0 or pal_id >= len(self.pack.pair_bytes):
+                                pal_id = 0
+                            pairs = self.pack.pair_bytes[pal_id]
+                        runs = fr.runs
+                        nruns = fr.nruns
+                        if p[0] == "chao" and not self.chao_face:
+                            runs, nruns = self._chao_flipped_runs(fr)
+                        gh.stamp_runs(
+                            window, vw, vh, runs, nruns, pairs, len(pairs) // 2, p[1], p[2]
+                        )
                     else:
-                        pal_id = fr.pal_id
-                        if pal_id < 0 or pal_id >= len(self.pack.pair_bytes):
-                            pal_id = 0
-                        pairs = self.pack.pair_bytes[pal_id]
-                    runs = fr.runs
-                    nruns = fr.nruns
-                    if p[0] == "chao" and not self.chao_face:
-                        runs, nruns = self._chao_flipped_runs(fr)
-                    gh.stamp_runs(
-                        window, vw, vh, runs, nruns, pairs, len(pairs) // 2, p[1], p[2]
-                    )
-                else:
-                    rgb, mask = self._native_views(fr, p[6])
-                    if p[0] == "chao" and not self.chao_face:
-                        rgb, mask = _mirror_baked(rgb, mask, fr.w, fr.h)
-                    gh.stamp(window, vw, vh, rgb, mask, fr.w, fr.h, p[1], p[2])
+                        rgb, mask = self._native_views(fr, p[6])
+                        if p[0] == "chao" and not self.chao_face:
+                            rgb, mask = _mirror_baked(rgb, mask, fr.w, fr.h)
+                        gh.stamp(window, vw, vh, rgb, mask, fr.w, fr.h, p[1], p[2])
+                    if p[0] == "sonic" or kind == "sonic":
+                        sonic_drew = True
+                except Exception as e:
+                    _phase("e" + type(e).__name__[:8])
             finally:
                 _brk_exit()
             dt = _us_diff(_mono_us(), ts)
@@ -8048,16 +8343,30 @@ class Sprite:
         times[4] = rings_us
         times[5] = fx_us
         times[6] = dig_us
+        # Digits may have drawn. Without Sonic the frame is the scenery
+        # dropout: do not present it.
+        self._paint_sonic_ok = sonic_drew or not sonic_planned
         return times
 
     def _present_copy(self, src):
-        """Hand the playfield to the push. The driver blocks until SPI is done.
+        """Copy the finished frame and hand the copy to the panel.
 
-        A 26 KB copy was ~2.3 ms on every cruise frame and still left the
-        next compose waiting, because drawRawBuf does not return early.
-        The next compose overwrites this buffer only after that return.
+        Compose writes scenery over the whole window before Sonic is
+        stamped. Pushing that same buffer lets the transfer read it
+        again while the next compose has already erased Sonic: the panel
+        keeps scenery with no character, and a driver that faults on the
+        overlap does not return before the 30 s watchdog. present_buf is
+        the stable image. A size mismatch pushes the live buffer.
         """
-        return src
+        if src is None:
+            return src
+        dst = self.present_buf
+        if dst is None or len(dst) != len(src):
+            return src
+        _phase("copy")
+        _feed_wdt()
+        dst[:] = src
+        return dst
 
     def _draw_native_frame(self, lcd, amount, fault=False):
         """Compose, stamp, and push through C. False falls back to Python."""
@@ -8088,6 +8397,9 @@ class Sprite:
             held = 1
         else:
             times = self._paint_native(amount, True, True)
+            if not self._paint_sonic_ok:
+                self._native_ready = False
+                return False
             compose_us = times[0]
             stamp_us = times[1]
             hud_us = times[2]
@@ -8139,6 +8451,7 @@ class Sprite:
             self._playfield_stamped = False
             return False
         self._corner_pushed = True
+        self._good_present = True
         _note_presented()
         self._fx_in_buffer = True
         self._playfield_stamped = True
@@ -8159,10 +8472,15 @@ class Sprite:
                 if self._draw_native_frame(lcd, amount, fault):
                     return
             except Exception as e:
+                _phase("e" + type(e).__name__[:8])
                 print("native frame failed:", e)
                 self._native_ready = False
                 self._fx_in_buffer = False
                 self._play_valid = False
+        # Native already showed a complete frame. A failed follow-up must
+        # not paint the sea over it. That paint is the scenery dropout.
+        if self._good_present:
+            return
         far = pack.by_name.get("far_bg")
         mid = pack.by_name.get("mid_bg")
         off = int(self.scroll)
@@ -8297,6 +8615,11 @@ class Sprite:
         if ocean_ready:
             self._note_timing(compose_us, stamp_us, push_us, held)
         if not self._playfield_stamped:
+            # The tile blit writes scenery straight to the panel. Once a
+            # complete frame has been shown, a failed present must leave
+            # that frame up. Overwriting it is the Sonic dropout.
+            if self._good_present:
+                return
             if not window_ready:
                 if far is not None:
                     blit_tiled_x(lcd, pack, far, 0, off, pal_b, 0, GAUGE_Y)
@@ -9010,6 +9333,7 @@ def pull_frames(bus, values, now=None):
         now = time.ticks_ms()
     if _can_stick_until is not None and time.ticks_diff(_can_stick_until, now) > 0:
         return 0
+    _phase("can")
     try:
         _can_recover(bus, now)
     except Exception:
@@ -9080,7 +9404,15 @@ def _show_boot_splash(lcd):
 
 
 def main():
-    global _BTN_HOOK
+    global _BTN_HOOK, _auto_sweep_run
+    # Before splash, caches, and the loop. Boot lines and the 1 Hz frame
+    # line both go through the guard, so a host that is not reading cannot
+    # block the CDC write that Windows turns into a surprise removal.
+    _install_cdc_guard()
+    # Before the splash. The previous run's RTC phase survives a watchdog
+    # reset, which is the line the 9 s USB gap used to swallow.
+    _report_last_reset()
+    _phase("boot")
     _begin_keep_splash()
     lcd = Lcd
     # Paint again in case this boot did not come through boot.py. The
@@ -9088,7 +9420,11 @@ def main():
     _show_boot_splash(lcd)
     pack = try_load_pixidx()
     sweep = Sweep()
-    button = ButtonWatch(find_btn(), sweep.start, toggle_auto_sweep)
+
+    def _button_sweep(now):
+        _begin_button_sweep(sweep, now)
+
+    button = ButtonWatch(find_btn(), _button_sweep, toggle_auto_sweep)
     # Ocean and sprite caches allocate here. Arm the watchdog after that so
     # the first build cannot reset the device.
     ui = Dashboard(lcd, pack, button=button)
@@ -9135,12 +9471,14 @@ def main():
         try:
             iter_us = _mono_us()
             _feed_wdt()
+            _phase("loop")
             if next_draw is not None:
                 # Sleep the microsecond leftover once. Do not come back and
                 # sleep_ms a remainder smaller than the 10 ms tick.
                 remain = _us_diff(next_draw, _mono_us())
                 if remain > 0:
                     _feed_wdt()
+                    _phase("sleep")
                     _brk_enter("sleep")
                     try:
                         _sleep_us(remain)
@@ -9154,6 +9492,16 @@ def main():
             button.poll(now)
             _poll_flash_quiet()
 
+            if sweep.active and _auto_sweep_run:
+                # The sweep branch below does not read the bus. Drain here
+                # so a car that starts talking ends this auto run instead
+                # of playing the bench speeds out.
+                _brk_enter("can")
+                try:
+                    last_rx_ms = _cut_auto_sweep(sweep, bus, values, now, last_rx_ms)
+                finally:
+                    _brk_exit()
+
             if sweep.active:
                 _brk_enter("sweep")
                 try:
@@ -9161,6 +9509,8 @@ def main():
                     if swept is not None:
                         values.update(swept)
                     fault = False
+                    if not sweep.active:
+                        _auto_sweep_run = False
                 finally:
                     _brk_exit()
             else:
@@ -9202,7 +9552,8 @@ def main():
                     _auto_sweep_enabled,
                 )
                 if start_auto:
-                    sweep.start(now)
+                    _phase("sweep")
+                    _begin_auto_sweep(sweep, now)
                     swept = sweep.step(now)
                     if swept is not None:
                         values.update(swept)
@@ -9257,8 +9608,8 @@ def main():
             # The panel has this frame. One slice, including when this frame
             # already ran long, so a drive cannot fill the heap and stall.
             _gc_after_present(_us_diff(_mono_us(), frame_started))
-            # Once a minute, finish a cycle if the slices have not kept a
-            # 16-byte hole. An overnight desk run otherwise fills the heap.
+            # Once a minute, slice until a 16-byte hole exists. Automatic
+            # collection stays off: the probe must not finish the cycle.
             if gc_room_ms == 0 or time.ticks_diff(now, gc_room_ms) >= 60000:
                 gc_room_ms = now
                 _gc_make_room()
@@ -9281,6 +9632,7 @@ def main():
                 _brk_exit()
             _brk_commit(_us_diff(_mono_us(), iter_us))
         except Exception as e:
+            _phase("e" + type(e).__name__[:8])
             _feed_wdt()
             if isinstance(e, MemoryError):
                 _gc_make_room()

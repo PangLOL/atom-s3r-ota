@@ -157,6 +157,24 @@ def main():
     assert start is False and armed is False and idle is None
     start, armed, idle = fw.auto_sweep_due(10000, 0, False, False, False, None)
     assert start is False and idle == 10000
+    assert fw._auto_sweep_enabled is True
+    held_sweep = fw.Sweep()
+    held_sweep.active = True
+    fw._auto_sweep_run = False
+    assert fw._cut_auto_sweep(held_sweep, object(), {}, 5000, 4900) == 4900
+    assert held_sweep.active is True
+    fw._begin_button_sweep(held_sweep, 5000)
+    assert fw._auto_sweep_run is False and held_sweep.active is True
+    fw._begin_auto_sweep(held_sweep, 5000)
+    assert fw._auto_sweep_run is True and held_sweep.active is True
+    quiet_bus = object()
+    # Last frame is outside the fault window, and this bus has nothing queued.
+    assert fw._cut_auto_sweep(held_sweep, quiet_bus, {}, 8000, 1000) == 1000
+    assert held_sweep.active is True and fw._auto_sweep_run is True
+    # A frame inside the fault window is live CAN. The auto run ends.
+    assert fw._cut_auto_sweep(held_sweep, quiet_bus, {}, 8000, 7000) == 7000
+    assert held_sweep.active is False and fw._auto_sweep_run is False
+    fw._auto_sweep_run = False
     if not hasattr(fw.M5, "update"):
         fw.M5.update = lambda: None
 
@@ -213,17 +231,18 @@ def main():
     try:
         buf = io.StringIO()
         sys.stdout = buf
-        assert fw._auto_sweep_enabled is False
-        fw.toggle_auto_sweep()
         assert fw._auto_sweep_enabled is True
-        assert buf.getvalue() == "auto-sweep on\n"
-        buf.seek(0)
-        buf.truncate()
         fw.toggle_auto_sweep()
         assert fw._auto_sweep_enabled is False
         assert buf.getvalue() == "auto-sweep off\n"
+        buf.seek(0)
+        buf.truncate()
+        fw.toggle_auto_sweep()
+        assert fw._auto_sweep_enabled is True
+        assert buf.getvalue() == "auto-sweep on\n"
     finally:
-        fw._auto_sweep_enabled = False
+        fw._auto_sweep_enabled = True
+        fw._auto_sweep_run = False
         sys.stdout = saved
 
     class _Fr(object):
@@ -1137,20 +1156,24 @@ def main():
     begin_src = inspect.getsource(fw._begin_keep_splash)
     assert "clear_display" in begin_src and "False" in begin_src
     main_src = inspect.getsource(fw.main)
+    assert main_src.index("_install_cdc_guard") < main_src.index("_begin_keep_splash")
     assert main_src.index("_begin_keep_splash") < main_src.index("_show_boot_splash")
     assert main_src.index("_show_boot_splash") < main_src.index("try_load_pixidx")
     assert main_src.index("try_load_pixidx") < main_src.index("Dashboard(")
     assert fw.APP_VERSION == 16
     assert fw.FACE_ENABLED is False
 
-    # Cruise was ~36 ms because a 26 KB present copy and a mid-paint
-    # yield sat on top of the paint. The push blocks, so the copy is
-    # skipped. The yield is not between compose and the stamp plan.
+    # The push buffer is a copy. Compose clears Sonic before the stamp,
+    # and the panel must not read those bytes.
     sp = fw.Sprite(None)
     src = bytearray(b"\x11\x22")
     sp.present_buf = bytearray(b"\x00\x00")
+    hand = sp._present_copy(src)
+    assert hand is sp.present_buf
+    assert bytes(hand) == b"\x11\x22"
+    assert bytes(src) == b"\x11\x22"
+    sp.present_buf = bytearray(b"\x00")
     assert sp._present_copy(src) is src
-    assert sp.present_buf == bytearray(b"\x00\x00")
     paint_src = inspect.getsource(fw.Sprite._paint_native)
     assert "offs_ready" in paint_src
     assert "_service(" not in paint_src
@@ -1416,11 +1439,113 @@ def main():
         return 0
 
     _gc.collect = _count_collect
+    enabled = {"n": 0}
+    saved_enable = getattr(_gc, "enable", None)
+
+    def _no_enable():
+        enabled["n"] += 1
+
+    _gc.enable = _no_enable
     try:
+        assert "enable" not in inspect.getsource(fw._gc_make_room)
         assert fw._gc_make_room() is True
         assert _gc_calls["n"] >= 1
+        assert enabled["n"] == 0
+        # A hole that shows up only after a few slices must keep collection
+        # off. The old probe turned it on and finished the cycle in one stall.
+        holes = {"n": 0}
+        saved_hole = fw._gc_hole
+
+        def _hole():
+            holes["n"] += 1
+            return holes["n"] >= 3
+
+        fw._gc_hole = _hole
+        try:
+            before = _gc_calls["n"]
+            assert fw._gc_make_room() is True
+            assert holes["n"] >= 3
+            assert _gc_calls["n"] > before
+            assert enabled["n"] == 0
+        finally:
+            fw._gc_hole = saved_hole
     finally:
         _gc.collect = _saved_collect
+        if saved_enable is None:
+            try:
+                del _gc.enable
+            except Exception:
+                pass
+        else:
+            _gc.enable = saved_enable
+
+    class _Cdc(object):
+        def __init__(self):
+            self.buf = ""
+            self.ready = False
+            self.limit = None
+
+        def write(self, data):
+            if self.limit is not None and len(self.buf) >= self.limit:
+                raise AssertionError("wrote past the poll")
+            self.buf += data
+            return len(data)
+
+        def flush(self):
+            return None
+
+        def ioctl(self, cmd, flags):
+            if cmd == 3 and self.ready:
+                if self.limit is not None and len(self.buf) >= self.limit:
+                    return 0
+                return 4
+            return 0
+
+    cdc = _Cdc()
+    saved_out = sys.stdout
+    try:
+        sys.stdout = cdc
+        fw._STDOUT_SINK = None
+        fw._STDOUT_POLL = 0
+        # Zero before any writable poll used to fail open and block in CDC.
+        assert fw._stdout_can_write() is False
+        assert cdc.buf == ""
+        fw._install_cdc_guard()
+        print("hidden")
+        assert cdc.buf == ""
+        cdc.ready = True
+        print("yo")
+        assert cdc.buf == "yo\n"
+        cdc.buf = ""
+        cdc.limit = 2
+        print("abcd")
+        assert cdc.buf == "ab"
+    finally:
+        sys.stdout = saved_out
+        fw._STDOUT_SINK = None
+        fw._STDOUT_POLL = 0
+    class _Rtc(object):
+        def __init__(self):
+            self.buf = b""
+
+        def memory(self, data=None):
+            if data is None:
+                return self.buf
+            self.buf = bytes(data)
+            return None
+
+    fake_rtc = _Rtc()
+    saved_rtc = fw._rtc
+    fw._rtc = lambda: fake_rtc
+    try:
+        assert fw._phase_read() == "none"
+        fw._phase("push")
+        assert fw._PHASE == "push"
+        assert fw._phase_read() == "push"
+        assert fw._reset_cause_text() == "na"
+    finally:
+        fw._rtc = saved_rtc
+        fw._PHASE = "boot"
     assert fw.FLASH_PREAMBLE == b"ATOMFLASH\n"
     assert fw.FLASH_ACK == "flash-quiet"
     assert fw._SERIAL_QUIET is False
